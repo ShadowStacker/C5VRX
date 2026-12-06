@@ -280,9 +280,9 @@ open the menu (menu: select).
 > does the same. Each full lap logs `FASTSCAN sweep=… ms=… per_channel_us=…`
 > on the serial console. The slower "strongest wins" SCAN is still in the
 > menu and on `s`.
-> The fast scan skips R8, E6, E7 and E8 (44 channels per lap): they sit
-> above Espressif's documented C5 range (5885 MHz), are not characterised,
-> and E7 gave consistent false positives. They stay selectable in the menu.
+> Both scans cover all 48 channels, including R8, E6, E7 and E8. Those
+> four sit above Espressif's documented C5 range (5885 MHz) and are not
+> characterised; E7 gave consistent false positives in the fast scan.
 >
 > **Thorough scan: hold SCAN for 0.6 s** (console `K`). Meant for two or
 > more drones on at once, where the fast scan can stop on a channel that

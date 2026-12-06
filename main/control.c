@@ -312,11 +312,12 @@ static void scan(void)
 
 static bool scan_pressed(void) { return s_scan_button_enabled && gpio_get_level(SCAN_BUTTON) == 0; }
 /* Either button cancels a scan in progress. */
-/* Fast scan visits only channels inside Espressif's documented C5 range
- * (rf_freq_in_spec). R8, E6, E7 and E8 sit above it, are reached by
- * shifting the synthesizer past the last documented centre, and gave
- * consistent false positives (E7); they stay selectable in the menu. */
-static bool fast_scan_channel(size_t ch) { return rf_freq_in_spec(rf_channel_freq(ch)); }
+/* Every table channel is scanned again, R8 and E6-E8 included (operator
+ * request): they sit above Espressif's documented C5 range (5885 MHz),
+ * are reached by shifting the synthesizer past the last documented
+ * centre, and E7 gave consistent false positives in the fast scan. The
+ * thorough scan's peak checks also apply to them. */
+static bool fast_scan_channel(size_t ch) { return ch < FPV_CHANNELS; }
 
 static bool boot_pressed(void) { return gpio_get_level(BOOT_BUTTON) == 0 || scan_pressed(); }
 
@@ -476,7 +477,6 @@ static void fast_scan(void)
         if (boot_pressed()) { cancelled = true; break; }
         if (same_vtx & (1ull << ch)) { ++sweep_channels; continue; }   /* already known: the VTX we left */
         s_scan_progress = (unsigned)(ch * 100u / FPV_CHANNELS);
-        if (!fast_scan_channel(ch)) continue;   /* R8, E6-E8: not characterised */
         if (rf_set_channel(ch) != ESP_OK) continue;   /* outside the C5 range */
         ++sweep_channels;
         fast_scan_screen(sweeps, false);
@@ -550,7 +550,7 @@ static void fast_scan(void)
  * carriers. Either gives a black-and-white or noisy copy of one drone.
  *
  * The thorough scan measures first and decides afterwards:
- * 1. Survey: every distinct in-range table frequency is measured at its own
+ * 1. Survey: every distinct table frequency is measured at its own
  *    highest unclipped gain (so a near and a far VTX are both measured
  *    linearly, IMD kept low), referred to the pin with Direct Gain's model
  *    as rx_level.h does, and checked for centred video (median of three).
@@ -659,7 +659,7 @@ static void thorough_scan(void)
     while (scan_pressed()) vTaskDelay(pdMS_TO_TICKS(TICK_MS));   /* the hold that started it */
     thorough_screen("MEASURING CHANNELS", "PRESS SCAN TO CANCEL", 0);
 
-    /* Distinct in-range frequencies, ascending. */
+    /* Distinct table frequencies, ascending. */
     unsigned n = 0;
     for (size_t ch = 0; ch < FPV_CHANNELS; ++ch) {
         const uint16_t f = rf_channel_freq(ch);
