@@ -291,6 +291,12 @@ static void scan(void)
 
 static bool scan_pressed(void) { return s_scan_button_enabled && gpio_get_level(SCAN_BUTTON) == 0; }
 /* Either button cancels a scan in progress. */
+/* Fast scan visits only channels inside Espressif's documented C5 range
+ * (rf_freq_in_spec). R8, E6, E7 and E8 sit above it, are reached by
+ * shifting the synthesizer past the last documented centre, and gave
+ * consistent false positives (E7); they stay selectable in the menu. */
+static bool fast_scan_channel(size_t ch) { return rf_freq_in_spec(rf_channel_freq(ch)); }
+
 static bool boot_pressed(void) { return gpio_get_level(BOOT_BUTTON) == 0 || scan_pressed(); }
 
 static analog_video_t fast_confidence(void)
@@ -365,7 +371,7 @@ static size_t fast_pick_neighbour(size_t cand, uint8_t scan_gain)
     list[count++] = cand;
     for (size_t i = 0; i < FPV_CHANNELS; ++i) {
         const int f = rf_channel_freq(i);
-        if (i == cand || abs(f - f0) > (int)FAST_SCAN_NEIGHBOUR_MHZ) continue;
+        if (i == cand || abs(f - f0) > (int)FAST_SCAN_NEIGHBOUR_MHZ || !fast_scan_channel(i)) continue;
         bool dup = false;   /* the same frequency in another band: measure once */
         for (unsigned k = 0; k < count; ++k)
             if (abs((int)rf_channel_freq(list[k]) - f) <= 2) dup = true;
@@ -413,7 +419,7 @@ static bool fast_back_around(size_t ch, size_t original)
     if (ch == original) return true;   /* a full lap */
     const int f0 = rf_channel_freq(original);
     for (size_t i = (ch + 1u) % FPV_CHANNELS; i != original; i = (i + 1u) % FPV_CHANNELS)
-        if (abs((int)rf_channel_freq(i) - f0) > (int)FAST_SCAN_NEIGHBOUR_MHZ) return false;
+        if (fast_scan_channel(i) && abs((int)rf_channel_freq(i) - f0) > (int)FAST_SCAN_NEIGHBOUR_MHZ) return false;
     return true;
 }
 
@@ -449,6 +455,7 @@ static void fast_scan(void)
         if (boot_pressed()) { cancelled = true; break; }
         if (same_vtx & (1ull << ch)) { ++sweep_channels; continue; }   /* already known: the VTX we left */
         s_scan_progress = (unsigned)(ch * 100u / FPV_CHANNELS);
+        if (!fast_scan_channel(ch)) continue;   /* R8, E6-E8: not characterised */
         if (rf_set_channel(ch) != ESP_OK) continue;   /* outside the C5 range */
         ++sweep_channels;
         fast_scan_screen(sweeps, false);

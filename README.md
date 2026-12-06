@@ -221,7 +221,7 @@ open the menu (menu: select).
 > normally-open push button from **D10** to **GND** (a 1 kΩ resistor in
 > series is recommended; see below). No pull-up is needed, the firmware
 > enables the internal one. A press starts a fast scan that steps through
-> all 48 channels in table order (R, A, B, E, F, L), starting after the
+> the channels in table order (R, A, B, E, F, L), starting after the
 > current one, and stops on the first channel with centred analog video.
 > Press SCAN again to scan on from the next channel; a SCAN or BOOT press
 > while it is still scanning cancels and returns to the starting channel.
@@ -238,6 +238,9 @@ open the menu (menu: select).
 > does the same. Each full lap logs `FASTSCAN sweep=… ms=… per_channel_us=…`
 > on the serial console. The slower "strongest wins" SCAN is still in the
 > menu and on `s`.
+> The fast scan skips R8, E6, E7 and E8 (44 channels per lap): they sit
+> above Espressif's documented C5 range (5885 MHz), are not characterised,
+> and E7 gave consistent false positives. They stay selectable in the menu.
 >
 > **Why D10:** D0, D1 and D2 carry the receiver's internal IQ signals and
 > must stay unconnected; D3 is a boot strapping pin. D10 is free unless the
