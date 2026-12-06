@@ -301,6 +301,7 @@ void menu_set_standard_mode(std_mode_t mode);
 void menu_dac_step(void);
 void status_screen(const char *title, const char *line1, const char *line2, int percent);
 void status_screen_end(void);
+void spectrum_screen(const menu_spectrum_view_t *v);   /* thorough-scan spectrum (fork) */
 bool menu_status_active(void);
 
 /* ---- profile.c ---- */

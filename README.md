@@ -262,9 +262,11 @@ open the menu (menu: select).
 > **Fork modification — fast scan on a separate SCAN button.** Wire a
 > normally-open push button from **D10** to **GND** (a 1 kΩ resistor in
 > series is recommended; see below). No pull-up is needed, the firmware
-> enables the internal one. A press starts a fast scan that steps through
-> the channels in table order (R, A, B, E, F, L), starting after the
-> current one, and stops on the first channel with centred analog video.
+> enables the internal one. A press starts a fast scan that steps up
+> through the frequencies of the enabled bands (each frequency once, so
+> R7/F8 on 5880 MHz is checked once), starting at the next frequency above
+> the current channel and wrapping from the top to the bottom, and stops on
+> the first channel with centred analog video.
 > Press SCAN again to scan on from the next channel; a SCAN or BOOT press
 > while it is still scanning cancels and returns to the starting channel.
 > With no VTX on it keeps looping until you press. While it scans, the
@@ -275,8 +277,10 @@ open the menu (menu: select).
 > that turn out to be that same VTX seen from next door are skipped until
 > the scan comes back around, so every other channel gets its turn; with
 > no other VTX on, it locks back on to the channel you started from. A
-> FOUND screen then names the channel for 2 s before the live picture
-> returns (the live picture itself cannot carry text). Console key `k`
+> FOUND screen then names the channel and its received level (for example
+> `F4  5800 MHZ  -52 DBM`) for 2 s before the live picture returns (the
+> live picture itself cannot carry text). When a frequency exists in two
+> bands, it stays in the band you started from. Console key `k`
 > does the same. Each full lap logs `FASTSCAN sweep=… ms=… per_channel_us=…`
 > on the serial console. The slower "strongest wins" SCAN is still in the
 > menu and on `s`.
@@ -291,6 +295,11 @@ open the menu (menu: select).
 > consistent false positives in the fast scan. Switching off bands you
 > don't fly makes a fast-scan lap shorter.
 >
+> **Levels** are dBm at the chip's antenna pin, from the same calibration
+> as the menu's dBm (thermal noise −96.7 dBm in the default filter); they
+> include the noise and read high behind an external LNA, so compare them
+> with each other rather than trusting the absolute number.
+>
 > **Thorough scan: hold SCAN for 0.6 s** (console `K`). Meant for two or
 > more drones on at once, where the fast scan can stop on a channel that
 > only carries another drone's signal through the filter edge (a
@@ -302,8 +311,12 @@ open the menu (menu: select).
 > ±15 MHz, have centred video, pass a ±2.5 MHz filter-edge check and are
 > not a mixing product (2A−B) of two stronger VTXs. It locks on to the
 > strongest VTX; if you are already on one, it goes to the next one up in
-> frequency, so holding SCAN again steps through the drones. The FOUND
-> screen shows `VTX 1 OF 2`. It takes about 2–4 s; a SCAN or BOOT press
+> frequency, so holding SCAN again steps through the drones. It ends on a
+> **SPECTRUM** screen for 4 s: one bar per frequency (height = received
+> level over the 40 dB under the strongest), the accepted VTXs white and
+> named under their bar, the chosen one with a cap, rejected channels with
+> video grey, and a footer such as `F4 5800  -52 DBM  1 OF 2`. It takes
+> about 2–4 s, plus the spectrum; a SCAN or BOOT press
 > cancels it. Every step is logged as `THOROUGH …` on the serial console,
 > with the rule that accepted or dropped each channel. The decisions live
 > in `main/scan_logic.h` and are tested on a PC by `test/test_scan_logic.c`

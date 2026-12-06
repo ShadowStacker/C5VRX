@@ -550,6 +550,62 @@ void menu_ui_render_status(menu_ui_rows_t ui, const menu_status_view_t *v)
     }
 }
 
+/* Thorough-scan spectrum (fork): the header of the status screen, one bar
+ * per surveyed frequency over the 40 dB under the strongest, the accepted
+ * VTXs white and named, the chosen one with a pill under its name, the
+ * frequency range at the ends and what happens next in the footer. */
+void menu_ui_render_spectrum(menu_ui_rows_t ui, const menu_spectrum_view_t *v)
+{
+    char buf[24];
+    s_ui = ui;
+    menu_ui_overflow = 0;
+    memset(ui, MENU_INK_BLACK, sizeof(menu_ui_rows_t));
+    const int x = 12, w = W - 24, top = 13, bottom = 42;
+    const unsigned n0 = v->n > MENU_SPECTRUM_MAX ? MENU_SPECTRUM_MAX : v->n;
+    if (n0) snprintf(buf, sizeof(buf), "SPECTRUM %u-%u", v->mhz[0], v->mhz[n0 - 1]);
+    else snprintf(buf, sizeof(buf), "SPECTRUM");
+    text(buf, x, 1, MENU_INK_WHITE);
+    snprintf(buf, sizeof(buf), "%s  %u", v->channel ? v->channel : "", v->freq_mhz);
+    text_box(buf, x, 1, w, ALIGN_RIGHT, FONT_TEXT, MENU_INK_GREY);
+    rect(x, 9, w, 1, MENU_INK_RULE);
+    const unsigned n = n0;
+    if (!n) {
+        text_box("NO READINGS", x, 24, w, ALIGN_CENTER, FONT_TEXT, MENU_INK_GREY);
+    } else {
+        int hi = -9999, lo = 9999;
+        for (unsigned k = 0; k < n; ++k) {
+            if (v->db_x10[k] <= -999) continue;
+            if (v->db_x10[k] > hi) hi = v->db_x10[k];
+            if (v->db_x10[k] < lo) lo = v->db_x10[k];
+        }
+        if (hi < lo) hi = lo = 0;
+        if (lo < hi - 400) lo = hi - 400;   /* 40 dB under the strongest */
+        if (hi - lo < 100) lo = hi - 100;
+        const int pitch = w / (int)n, bw = pitch > 3 ? pitch - 2 : 1, span = bottom - top;
+        rect(x, bottom + 1, w, 1, MENU_INK_RULE);
+        for (unsigned k = 0; k < n; ++k) {
+            const int bx = x + (int)k * pitch + (pitch - bw) / 2;
+            const int db = v->db_x10[k];
+            int h = db <= -999 ? 0 : 1 + (db < lo ? 0 : (db - lo) * span / (hi - lo));
+            if (h > span) h = span;
+            const uint8_t m = v->mark[k];
+            const uint8_t ink = m >= MENU_SPECTRUM_VTX ? MENU_INK_WHITE : m == MENU_SPECTRUM_REJECTED ? MENU_INK_GREY :
+                                MENU_INK_TRACK;
+            if (h) rect(bx, bottom + 1 - h, bw, h, ink);
+            /* The chosen VTX: a cap over its bar (two rows above it). */
+            if (m == MENU_SPECTRUM_CHOSEN) rect(bx - 2, bottom - 1 - h, bw + 4, 1, MENU_INK_WHITE);
+            if (m >= MENU_SPECTRUM_VTX && v->name[k][0]) {
+                int lw = 24, lx = bx + bw / 2 - lw / 2;
+                if (lx < 0) lx = 0;
+                if (lx + lw > W) lx = W - lw;
+                text_box(v->name[k], lx, 45, lw, ALIGN_CENTER, FONT_TEXT,
+                         m == MENU_SPECTRUM_CHOSEN ? MENU_INK_WHITE : MENU_INK_GREY);
+            }
+        }
+    }
+    text_box(v->footer, x, 51, w, ALIGN_CENTER, FONT_TEXT, MENU_INK_WHITE);
+}
+
 void menu_ui_render_splash(menu_ui_rows_t ui, int percent)
 {
     menu_ui_render_splash_health(ui, percent, false);

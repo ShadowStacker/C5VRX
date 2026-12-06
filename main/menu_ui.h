@@ -106,10 +106,28 @@ typedef struct {
     bool exp_active;
 } menu_status_view_t;
 
+/* Thorough-scan spectrum (fork): one bar per surveyed frequency, ascending,
+ * its height the measured level; the VTXs the scan accepted are white and
+ * named under their bar, the chosen one marked. */
+#define MENU_SPECTRUM_MAX 48
+enum { MENU_SPECTRUM_QUIET, MENU_SPECTRUM_REJECTED, MENU_SPECTRUM_VTX, MENU_SPECTRUM_CHOSEN };
+typedef struct {
+    unsigned n;
+    uint16_t mhz[MENU_SPECTRUM_MAX];
+    int16_t db_x10[MENU_SPECTRUM_MAX];   /* <= -999: no reading */
+    uint8_t mark[MENU_SPECTRUM_MAX];     /* MENU_SPECTRUM_* */
+    char name[MENU_SPECTRUM_MAX][4];     /* "F4" */
+    char footer[40];                     /* "LOCKING F4 5800  -52 DBM  1 OF 2" */
+    const char *channel;
+    unsigned freq_mhz;
+    bool exp_active;
+} menu_spectrum_view_t;
+
 typedef uint8_t menu_ui_rows_t[MENU_UI_LINES][MENU_UI_BYTES];
 
 void menu_ui_render(menu_ui_rows_t ui, const menu_view_t *v);
 void menu_ui_render_status(menu_ui_rows_t ui, const menu_status_view_t *v);
+void menu_ui_render_spectrum(menu_ui_rows_t ui, const menu_spectrum_view_t *v);
 /* Boot screen: the C5VRX logo (menu_logo.h) over a loading bar, 0..100. */
 void menu_ui_render_splash(menu_ui_rows_t ui, int percent);
 void menu_ui_render_splash_health(menu_ui_rows_t ui, int percent, bool needs_calibration);

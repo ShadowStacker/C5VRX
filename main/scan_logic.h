@@ -217,3 +217,60 @@ static inline const char *survey_verdict_name(survey_verdict_t v)
     }
     return "?";
 }
+
+/* ---- Fast scan order ----------------------------------------------------------
+ * The fast scan visits the enabled channels in ascending frequency, so
+ * "next" is the next frequency up rather than the next table entry (the
+ * bands interleave). A frequency within SURVEY_DUP_MHZ of one already
+ * listed is visited once: by the channel of prefer_band (the current band)
+ * when it has one, else by the first in table order. Returns the count. */
+static inline unsigned scan_order_build(const uint16_t *freqs, unsigned count, uint8_t mask, unsigned prefer_band,
+                                        uint8_t *order)
+{
+    unsigned m = 0;
+    for (unsigned pass = 0; pass < 2u; ++pass)
+        for (unsigned ch = 0; ch < count; ++ch) {
+            if (!scan_band_enabled(mask, ch) || (ch / SCAN_BAND_CHANNELS == prefer_band) != (pass == 0u)) continue;
+            bool dup = false;
+            for (unsigned k = 0; k < m; ++k)
+                if (abs((int)freqs[order[k]] - (int)freqs[ch]) <= SURVEY_DUP_MHZ) dup = true;
+            if (dup) continue;
+            unsigned at = m++;
+            while (at && freqs[order[at - 1u]] > freqs[ch]) { order[at] = order[at - 1u]; --at; }
+            order[at] = (uint8_t)ch;
+        }
+    return m;
+}
+
+/* The lap's last position: the highest frequency at or just above the
+ * start frequency (within SURVEY_DUP_MHZ); the scan begins one after it,
+ * at the next frequency up, and wraps from the top to the bottom. */
+static inline unsigned scan_order_start(const uint8_t *order, unsigned m, const uint16_t *freqs, uint16_t start_mhz)
+{
+    unsigned last = m ? m - 1u : 0u;   /* below every entry: the lap ends at the top */
+    for (unsigned k = 0; k < m; ++k)
+        if ((int)freqs[order[k]] <= (int)start_mhz + SURVEY_DUP_MHZ) last = k;
+    return last;
+}
+
+/* True when every position still ahead in the lap (after pos, through the
+ * lap's last position) is within window_mhz of the start frequency: the
+ * scan has come back around to the start VTX's neighbours. */
+static inline bool scan_order_back_around(const uint8_t *order, unsigned m, const uint16_t *freqs, unsigned pos,
+                                          unsigned last, uint16_t start_mhz, unsigned window_mhz)
+{
+    if (!m || pos == last) return true;
+    for (unsigned q = (pos + 1u) % m;; q = (q + 1u) % m) {
+        if (abs((int)freqs[order[q]] - (int)start_mhz) > (int)window_mhz) return false;
+        if (q == last) return true;
+    }
+}
+
+/* Pin level in dBm x10 from survey dB x10 (over the G83 calibration noise,
+ * rx_level.h: -96.7 dBm in the default filter). Carrier plus noise, and
+ * only as exact as that calibration: behind an external LNA it reads high. */
+#define SCAN_NOISE_DBM_X10 (-967)
+static inline int scan_level_dbm_x10(int db_x10)
+{
+    return db_x10 <= SURVEY_NONE_DB ? SURVEY_NONE_DB * 10 : SCAN_NOISE_DBM_X10 + db_x10;
+}

@@ -131,6 +131,41 @@ int main(int argc, char **argv)
     v = base(); v.cursor = MENU_SCAN; v.scan_bands = 0x15; menu_ui_render(ui, &v); check("scan_bands_rbf", false);
     v = base(); v.cursor = MENU_SCAN; v.scan_open = true; v.scan_active = true; v.scan_progress = 40;
     menu_ui_render(ui, &v); check("scan_sub_running", false);
+    /* Thorough-scan spectrum (fork): 42 bars with two VTXs and the
+     * chosen one, the strongest possible footer, few bars, none. */
+    {
+        static const uint16_t f[42] = {5362, 5399, 5436, 5473, 5510, 5547, 5584, 5621, 5645, 5658, 5665, 5685, 5695,
+                                       5705, 5725, 5732, 5740, 5745, 5752, 5760, 5765, 5769, 5780, 5785, 5790, 5800,
+                                       5806, 5809, 5820, 5825, 5828, 5840, 5845, 5860, 5865, 5880, 5885, 5905, 5917,
+                                       5925, 5945, 5950};
+        menu_spectrum_view_t sp;
+        memset(&sp, 0, sizeof(sp));
+        sp.n = 42; sp.channel = "F4"; sp.freq_mhz = 5800;
+        for (unsigned k = 0; k < sp.n; ++k) {
+            sp.mhz[k] = f[k];
+            sp.db_x10[k] = (int16_t)(k == 19 || k == 25 ? 420 : k == 22 ? 300 : 10 + (int)(k % 5) * 8);
+            sp.mark[k] = k == 22 ? MENU_SPECTRUM_REJECTED : MENU_SPECTRUM_QUIET;
+            snprintf(sp.name[k], sizeof(sp.name[k]), "%c%u", "RABEFL"[k % 6], k % 8 + 1);
+        }
+        sp.db_x10[3] = -999;
+        sp.mark[19] = MENU_SPECTRUM_VTX; sp.mark[25] = MENU_SPECTRUM_CHOSEN;
+        snprintf(sp.footer, sizeof(sp.footer), "F4 5800  -100 DBM  2 OF 2");
+        menu_ui_render_spectrum(ui, &sp); check("spectrum_two", false);
+        sp.mark[0] = MENU_SPECTRUM_VTX; sp.mark[41] = MENU_SPECTRUM_VTX;   /* names at both edges */
+        menu_ui_render_spectrum(ui, &sp); check("spectrum_edges", false);
+        sp.n = 6; sp.mark[5] = MENU_SPECTRUM_CHOSEN;
+        snprintf(sp.footer, sizeof(sp.footer), "NO VTX, BACK TO R1");
+        menu_ui_render_spectrum(ui, &sp); check("spectrum_few", false);
+        sp.n = 0; menu_ui_render_spectrum(ui, &sp); check("spectrum_none", false);
+        for (unsigned k = 0; k < 42; ++k) sp.db_x10[k] = -999;
+        sp.n = 42; menu_ui_render_spectrum(ui, &sp); check("spectrum_no_readings", false);
+    }
+    /* FOUND with its level (fast scan). */
+    {
+        menu_status_view_t st = {.title = "FOUND", .line1 = "R8  5917 MHZ  -100 DBM", .line2 = "PRESS SCAN TO SCAN ON",
+                                 .percent = -1, .channel = "R8", .freq_mhz = 5917};
+        menu_ui_render_status(ui, &st); check("found_level", false);
+    }
     /* Scrolling: the cursor row is drawn (white pill) at every position. */
     for (int i = 0; i < MENU_ITEMS; ++i) {
         v = base(); v.cursor = i; menu_ui_render(ui, &v);

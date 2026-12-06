@@ -126,9 +126,22 @@ void menu_splash_end(void)
     menu_close();
 }
 
+/* The thorough scan's spectrum (fork) takes the status screen's place. */
+static menu_spectrum_view_t s_spectrum;
+static bool s_status_spectrum;
+
 static void render_status(void)
 {
     raster_restore();
+    if (s_status_spectrum) {
+        const fpv_channel_t *sc = rf_channel();
+        s_spectrum.channel = sc->name;
+        s_spectrum.freq_mhz = sc->freq_mhz;
+        s_spectrum.exp_active = experimental_mask() != 0;
+        menu_ui_render_spectrum(s_raster.ui, &s_spectrum);
+        sync_dma_c2m(s_raster.ui, sizeof(s_raster.ui));
+        return;
+    }
     const fpv_channel_t *ch = rf_channel();
     const menu_status_view_t v = {
         .title = s_status_title, .line1 = s_status_line1, .line2 = s_status_line2,
@@ -148,6 +161,7 @@ void status_screen(const char *title, const char *line1, const char *line2, int 
     snprintf(s_status_line1, sizeof(s_status_line1), "%s", line1);
     snprintf(s_status_line2, sizeof(s_status_line2), "%s", line2);
     s_status_percent = percent;
+    s_status_spectrum = false;
     if (!s_status) {
         s_status = true;
         if (!s_menu_active && !menu_open()) {
@@ -159,10 +173,21 @@ void status_screen(const char *title, const char *line1, const char *line2, int 
     render_status();
 }
 
+/* The spectrum in place of a status screen; ended by status_screen_end. */
+void spectrum_screen(const menu_spectrum_view_t *v)
+{
+    s_spectrum = *v;
+    status_screen("SPECTRUM", "", "", -1);   /* takes TX like any status screen */
+    if (!s_status) return;
+    s_status_spectrum = true;
+    render_status();
+}
+
 void status_screen_end(void)
 {
     if (!s_status) return;
     s_status = false;
+    s_status_spectrum = false;
     menu_close();
 }
 

@@ -317,9 +317,11 @@ static void scan(void)
 
 /* ---- Menu actions ---------------------------------------------------------- */
 /* ---- Fast scan (SCAN button on D10, console k) ------------------------------
- * Steps through every channel in table order, starting at the one after the
- * current, as fast as the radio allows, and stops on the first channel that
- * carries centred analog video. It loops over the table until it finds one,
+ * Steps through the channels of the enabled bands in ascending frequency
+ * (each frequency once, scan_logic.h), starting at the next frequency up
+ * from the current channel and wrapping from the top to the bottom, as fast
+ * as the radio allows, and stops on the first channel that carries centred
+ * analog video. It loops over the table until it finds one,
  * so with no VTX on it keeps scanning; a SCAN or BOOT press during the scan
  * cancels it and returns to the channel it started on. Pressing SCAN on a
  * found channel scans on from the next one.
@@ -460,62 +462,87 @@ static size_t fast_pick_neighbour(size_t cand, uint8_t scan_gain)
     return best;
 }
 
-/* True when every channel still ahead in this lap (after `ch`, before the
- * start channel) lies within the neighbour window of the start channel:
- * the scan has come back around, and anything left would only show the
- * start channel's VTX again. */
-static bool fast_back_around(size_t ch, size_t original)
+/* The same frequency in the start channel's band, when the table has it
+ * (5880 is R7 and F8): a scan does not move the user to another band for
+ * nothing. */
+static size_t prefer_band_of(size_t ch, size_t original)
 {
-    if (ch == original) return true;   /* a full lap */
-    const int f0 = rf_channel_freq(original);
-    for (size_t i = (ch + 1u) % FPV_CHANNELS; i != original; i = (i + 1u) % FPV_CHANNELS)
-        if (fast_scan_channel(i) && abs((int)rf_channel_freq(i) - f0) > (int)FAST_SCAN_NEIGHBOUR_MHZ) return false;
-    return true;
+    const unsigned band = (unsigned)(original / 8u);
+    for (size_t i = band * 8u; i < band * 8u + 8u && i < FPV_CHANNELS; ++i)
+        if (rf_channel_freq(i) == rf_channel_freq(ch)) return i;
+    return ch;
+}
+
+/* Pin level of the current channel, dBm x10 (scan_logic.h), at the highest
+ * unclipped gain from the top; leaves the gain there. */
+static float survey_unclipped(uint8_t *gain);
+static int survey_db_x10(float rel);
+static int scan_level_now(void)
+{
+    uint8_t gain = receiver_gain_top();
+    receiver_set_gain(gain);
+    vTaskDelay(pdMS_TO_TICKS(8));
+    return scan_level_dbm_x10(survey_db_x10(survey_unclipped(&gain)));
+}
+
+static void level_text(char *buf, size_t size, int dbm_x10)
+{
+    if (dbm_x10 <= SURVEY_NONE_DB * 10) snprintf(buf, size, "-- DBM");
+    else snprintf(buf, size, "%d DBM", (dbm_x10 - (dbm_x10 < 0 ? 5 : -5)) / 10);
 }
 
 static void fast_scan(void)
 {
     if (!receiver_pause("FASTSCAN")) return;
     const size_t original = rf_channel_index();
+    const uint16_t original_mhz = rf_channel_freq(original);
     const uint8_t max_gain = rf_gain_table()->max_index, scan_gain = 52u;
     bool found = false, cancelled = false;
     unsigned sweeps = 0;
     _Static_assert(FPV_CHANNELS <= 64u, "same_vtx is a 64-bit channel mask");
     uint64_t same_vtx = 0;   /* channels whose video resolved to the start channel */
+    /* Ascending frequency over the enabled bands, each frequency once
+     * (scan_logic.h); the lap starts at the next frequency up. */
+    uint16_t freqs[FPV_CHANNELS];
+    uint8_t order[FPV_CHANNELS];
+    for (size_t i = 0; i < FPV_CHANNELS; ++i) freqs[i] = rf_channel_freq(i);
+    const unsigned m = scan_order_build(freqs, FPV_CHANNELS, control_scan_bands(), (unsigned)(original / 8u), order);
+    const unsigned last = scan_order_start(order, m, freqs, original_mhz);
     s_scan_active = true;
     s_scan_progress = 0;
     receiver_set_gain(scan_gain);
     vTaskDelay(pdMS_TO_TICKS(FAST_SCAN_SETTLE_MS));
     /* Leaving a channel with video: that VTX is not a result this time. */
     const bool left_video = fast_candidate(fast_confidence());
-    printf("FASTSCAN start from=%s%s (SCAN or BOOT cancels)\n", rf_channel()->name, left_video ? " (has video, skipping it)" : "");
+    printf("FASTSCAN start from=%s %u MHz%s, %u frequencies per lap, ascending (SCAN or BOOT cancels)\n",
+           rf_channel()->name, original_mhz, left_video ? " (has video, skipping it)" : "", m);
     fast_scan_screen(0, true);
+    unsigned pos = last, steps = 0;
     size_t ch = original;
     int64_t sweep_t0 = esp_timer_get_time();
-    unsigned sweep_channels = 0;
-    while (!found && !cancelled) {
-        ch = (ch + 1u) % FPV_CHANNELS;
-        if (ch == original) {   /* one full lap without video */
+    while (!found && !cancelled && m) {
+        if (steps && steps % m == 0u) {   /* one full lap without video */
             const int64_t us = esp_timer_get_time() - sweep_t0;
             printf("FASTSCAN sweep=%u ms=%lld channels=%u per_channel_us=%lld (no video)\n", ++sweeps,
-                   (long long)(us / 1000), sweep_channels, sweep_channels ? (long long)(us / sweep_channels) : 0LL);
+                   (long long)(us / 1000), m, (long long)(us / m));
             sweep_t0 = esp_timer_get_time();
-            sweep_channels = 0;
         }
+        ++steps;
+        pos = (pos + 1u) % m;
+        ch = order[pos];
         if (boot_pressed()) { cancelled = true; break; }
-        if (same_vtx & (1ull << ch)) { ++sweep_channels; continue; }   /* already known: the VTX we left */
-        s_scan_progress = (unsigned)(ch * 100u / FPV_CHANNELS);
-        if (rf_set_channel(ch) != ESP_OK) continue;   /* outside the C5 range */
-        ++sweep_channels;
+        if (same_vtx & (1ull << ch)) continue;   /* already known: the VTX we left */
+        s_scan_progress = (unsigned)(pos * 100u / m);
+        if (rf_set_channel(ch) != ESP_OK) continue;
         fast_scan_screen(sweeps, false);
         vTaskDelay(pdMS_TO_TICKS(FAST_SCAN_SETTLE_MS));
         analog_video_t v = fast_confidence();
         if (!fast_candidate(v)) {
             /* A far VTX is starved at the scan gain: one more look at maximum,
              * only when the window shows energy (as scan() does). */
-            metrics_t m = {0};
-            if (copy_control_window(s_window, CONTROL_BYTES)) m = measure_window(s_window, CONTROL_BYTES);
-            if (m.origin_pm > 500) {
+            metrics_t mt = {0};
+            if (copy_control_window(s_window, CONTROL_BYTES)) mt = measure_window(s_window, CONTROL_BYTES);
+            if (mt.origin_pm > 500) {
                 receiver_set_gain(max_gain);
                 vTaskDelay(pdMS_TO_TICKS(FAST_SCAN_GAIN_SETTLE_MS));
                 analog_video_t far = fast_confidence();
@@ -536,26 +563,32 @@ static void fast_scan(void)
          * it is skipped so every other channel gets its turn; once the lap
          * has come back around (only the start channel's neighbours, or the
          * start channel itself, left), the scan locks back on to it. */
-        if (pick == original && left_video && fast_back_around(ch, original)) {
+        const bool start_vtx = pick == original || freqs[pick] == original_mhz;
+        if (start_vtx && left_video &&
+            scan_order_back_around(order, m, freqs, pos, last, original_mhz, FAST_SCAN_NEIGHBOUR_MHZ)) {
             printf("FASTSCAN back around at %s: no other VTX, locking back on to the start channel\n", cand_name);
-        } else if (pick == original && left_video) {
+        } else if (start_vtx && left_video) {
             same_vtx |= 1ull << ch;
             printf("FASTSCAN %s is the start channel's VTX, scanning on\n", cand_name);
             continue;
         }
-        if (rf_set_channel(pick) != ESP_OK) { (void)rf_set_channel(ch); continue; }
-        if (pick != ch) printf("FASTSCAN neighbour %s wins over %s\n", rf_channel()->name, cand_name);
+        const size_t target = start_vtx ? original : prefer_band_of(pick, original);
+        if (rf_set_channel(target) != ESP_OK) { (void)rf_set_channel(ch); continue; }
+        if (target != ch) printf("FASTSCAN neighbour %s wins over %s\n", rf_channel()->name, cand_name);
         found = true;
     }
     if (cancelled) {
         (void)rf_set_channel(original);
         while (boot_pressed()) vTaskDelay(pdMS_TO_TICKS(TICK_MS));   /* the release is not a new press */
     }
+    int level = SURVEY_NONE_DB * 10;
     if (found) {
         /* The live picture cannot carry text (the hardware demodulator feeds
-         * the DAC directly), so name the channel before going live. */
-        char line1[32];
-        snprintf(line1, sizeof(line1), "%s  %u MHZ", rf_channel()->name, rf_channel()->freq_mhz);
+         * the DAC directly), so name the channel and its level first. */
+        level = scan_level_now();
+        char line1[40], lv[16];
+        level_text(lv, sizeof(lv), level);
+        snprintf(line1, sizeof(line1), "%s  %u MHZ  %s", rf_channel()->name, rf_channel()->freq_mhz, lv);
         status_screen("FOUND", line1, "PRESS SCAN TO SCAN ON", -1);
         vTaskDelay(pdMS_TO_TICKS(FAST_SCAN_FOUND_MS));
     }
@@ -563,8 +596,8 @@ static void fast_scan(void)
     s_scan_active = false;
     receiver_set_gain(max_gain);
     receiver_resume();
-    printf("FASTSCAN result=%s channel=%s %u MHz\n", found ? "found" : "cancelled",
-           rf_channel()->name, rf_channel()->freq_mhz);
+    printf("FASTSCAN result=%s channel=%s %u MHz level_dbm=%.1f\n", found ? "found" : "cancelled",
+           rf_channel()->name, rf_channel()->freq_mhz, level / 10.0);
     after_retune();
 }
 
@@ -600,7 +633,7 @@ static void fast_scan(void)
 #define SURVEY_SETTLE_MS     8u     /* after a retune */
 #define SURVEY_GAIN_MS       4u     /* after a gain write */
 #define SURVEY_WINDOWS       4u     /* control windows per power reading */
-#define SURVEY_FOUND_MS    2500u
+#define SURVEY_FOUND_MS    4000u   /* the spectrum before live video */
 /* The decisions (peaks, skirt, mixing products, which VTX) and their
  * limits are in scan_logic.h, host-tested in test/test_scan_logic.c. */
 
@@ -729,30 +762,35 @@ static void thorough_scan(void)
     }
 
     const int pick = cancelled ? -1 : survey_pick(s_survey, n, original_mhz);
-    size_t target = original;
-    if (pick >= 0) {
-        target = s_survey[pick].ch;
-        /* The same frequency in the current band, if the table has it. */
-        const unsigned band = (unsigned)(original / 8u);
-        for (size_t i = band * 8u; i < band * 8u + 8u; ++i)
-            if (rf_channel_freq(i) == s_survey[pick].mhz) target = i;
-    }
+    const size_t target = pick >= 0 ? prefer_band_of(s_survey[pick].ch, original) : original;
     (void)rf_set_channel(target);
     receiver_set_gain(max_gain);
 
     if (cancelled) {
         while (boot_pressed()) vTaskDelay(pdMS_TO_TICKS(TICK_MS));
     } else {
-        char line1[32], line2[32];
-        if (pick < 0) {
-            snprintf(line1, sizeof(line1), "NO VTX FOUND");
-            snprintf(line2, sizeof(line2), "BACK TO %s", rf_channel()->name);
-        } else {
-            snprintf(line1, sizeof(line1), "%s  %u MHZ", rf_channel()->name, rf_channel()->freq_mhz);
-            snprintf(line2, sizeof(line2), "VTX %u OF %d%s", survey_vtx_number(s_survey, n, pick), found,
-                     found > 1 ? ", HOLD FOR NEXT" : "");
+        /* The spectrum: every surveyed level, the VTXs named, the chosen one
+         * marked, and the channel it locks on to in the footer. */
+        static menu_spectrum_view_t sv;
+        memset(&sv, 0, sizeof(sv));
+        sv.n = n > MENU_SPECTRUM_MAX ? MENU_SPECTRUM_MAX : n;
+        for (unsigned k = 0; k < sv.n; ++k) {
+            const survey_pt_t *p = &s_survey[k];
+            sv.mhz[k] = p->mhz;
+            sv.db_x10[k] = p->db_x10;
+            sv.mark[k] = (int)k == pick ? MENU_SPECTRUM_CHOSEN : p->verdict == SURVEY_VTX ? MENU_SPECTRUM_VTX :
+                         p->verdict == SURVEY_NO_VIDEO ? MENU_SPECTRUM_QUIET : MENU_SPECTRUM_REJECTED;
+            sv.name[k][0] = "RABEFL"[p->ch / 8u % 6u];   /* the table's naming: "F4" */
+            sv.name[k][1] = (char)('1' + p->ch % 8u);
+            sv.name[k][2] = 0;
         }
-        status_screen(pick < 0 ? "THOROUGH SCAN" : "FOUND", line1, line2, -1);
+        if (pick >= 0) snprintf(sv.name[pick], sizeof(sv.name[pick]), "%s", rf_channel()->name);   /* the band it locks in */
+        char lv[16];
+        level_text(lv, sizeof(lv), pick >= 0 ? scan_level_dbm_x10(s_survey[pick].db_x10) : SURVEY_NONE_DB * 10);
+        if (pick < 0) snprintf(sv.footer, sizeof(sv.footer), "NO VTX, BACK TO %s", rf_channel()->name);
+        else snprintf(sv.footer, sizeof(sv.footer), "%s %u  %s  %u OF %d", rf_channel()->name,
+                      rf_channel()->freq_mhz, lv, survey_vtx_number(s_survey, n, pick), found);
+        spectrum_screen(&sv);
         vTaskDelay(pdMS_TO_TICKS(SURVEY_FOUND_MS));
     }
     status_screen_end();

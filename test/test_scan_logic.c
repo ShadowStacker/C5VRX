@@ -182,9 +182,51 @@ static int abort_after(void *ctx, const survey_pt_t *p, uint8_t gain, int offset
     return (*left)-- > 0 ? 100 : SURVEY_ABORT;
 }
 
+static void test_order(void)
+{
+    uint8_t order[48];
+    const unsigned m = scan_order_build(s_table, 48, SCAN_BANDS_ALL, 0, order);
+    bool sorted = true;
+    for (unsigned k = 1; k < m; ++k) sorted &= s_table[order[k]] > s_table[order[k - 1]] + SURVEY_DUP_MHZ;
+    CHECK(sorted && m == 42, "ascending, duplicates once (m=%u)", m);
+    /* 5880 is R7 and F8: from band R, R7 is listed; from band F, F8. */
+    bool r7 = false, f8 = false;
+    for (unsigned k = 0; k < m; ++k) { r7 |= order[k] == 6; f8 |= order[k] == 39; }
+    CHECK(r7 && !f8, "R7 stands for 5880 from band R");
+    uint8_t order_f[48];
+    const unsigned mf = scan_order_build(s_table, 48, SCAN_BANDS_ALL, 4, order_f);
+    r7 = f8 = false;
+    for (unsigned k = 0; k < mf; ++k) { r7 |= order_f[k] == 6; f8 |= order_f[k] == 39; }
+    CHECK(mf == 42 && f8 && !r7, "F8 stands for 5880 from band F");
+    /* From F4 (5800) the next frequency up is A4/R5 (5805/5806), not F5. */
+    const unsigned last = scan_order_start(order_f, mf, s_table, 5800);
+    CHECK(s_table[order_f[last]] == 5800, "the lap ends on the start frequency");
+    const unsigned first = (last + 1u) % mf;
+    CHECK(s_table[order_f[first]] == 5806, "next up from 5800 is R5/A4, scanned once as R5 (got %u)", s_table[order_f[first]]);
+    /* From the top it wraps to the bottom (L1). */
+    const unsigned top = scan_order_start(order_f, mf, s_table, 5945);
+    CHECK(s_table[order_f[(top + 1u) % mf]] == 5362, "wraps to L1");
+    /* From a frequency not in the list (band L off, start on L3): next up. */
+    uint8_t order_nl[48];
+    const unsigned mn = scan_order_build(s_table, 48, 0x1f, 5, order_nl);
+    const unsigned s_nl = scan_order_start(order_nl, mn, s_table, 5436);
+    CHECK(s_table[order_nl[(s_nl + 1u) % mn]] == 5645, "from L3 with L off: E4 first");
+    /* Back around: from 5800, at 5760 everything left is within 45 MHz. */
+    unsigned at = 0;
+    for (unsigned k = 0; k < mf; ++k) if (s_table[order_f[k]] == 5760) at = k;
+    CHECK(scan_order_back_around(order_f, mf, s_table, at, last, 5800, 45), "5760: only the start's neighbours left");
+    for (unsigned k = 0; k < mf; ++k) if (s_table[order_f[k]] == 5658) at = k;
+    CHECK(!scan_order_back_around(order_f, mf, s_table, at, last, 5800, 45), "5658: more ahead");
+    CHECK(scan_order_back_around(order_f, mf, s_table, last, last, 5800, 45), "a full lap");
+    /* Level: the G83 noise is -96.7 dBm; 40 dB over it is -56.7 dBm. */
+    CHECK(scan_level_dbm_x10(400) == -567, "level");
+    printf("ok  fast scan order (%u frequencies)\n", m);
+}
+
 int main(void)
 {
     test_bands();
+    test_order();
     test_add();
     test_pick();
 
