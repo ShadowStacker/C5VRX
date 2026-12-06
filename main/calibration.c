@@ -97,17 +97,19 @@ bool video_recent(void)
 }
 
 /* Manual request (menu or console): runs the startup phase once more, in
- * this task (the console keeps draining USB). */
+ * this task (the console keeps draining USB). A live STRONG LANE step is no
+ * PHY experiment: the calibration's pause returns to the ultrafine lane
+ * (receiver_pause) before anything is measured. */
 static volatile bool s_manual_requested, s_full_requested;
 void filter_request(void)
 {
-    if (experimental_transfer_active()) { printf("CAL refused: reset PHY experiments first\n"); return; }
+    if (experimental_transfer_active() && !receiver_strong_lane()) { printf("CAL refused: reset PHY experiments first\n"); return; }
     if (s_startup) { printf("COMMAND F refused=busy\n"); return; }
     s_manual_requested = true;
 }
 void filter_request_full(void)
 {
-    if (experimental_transfer_active()) { printf("CAL refused: reset PHY experiments first\n"); return; }
+    if (experimental_transfer_active() && !receiver_strong_lane()) { printf("CAL refused: reset PHY experiments first\n"); return; }
     if (s_startup) { printf("COMMAND B refused=busy\n"); return; }
     s_full_requested = true; s_manual_requested = true;
 }
@@ -161,6 +163,7 @@ static void startup_phase(bool full)
 {
     const bool manual = true;
     s_startup = true;
+    s_dco_last_why = "not_run";
     cal_dc_noise_cache_clear();
     {
         const uint8_t m = manual;
@@ -240,7 +243,8 @@ static void startup_phase(bool full)
             snprintf(line1, sizeof(line1), "DC: %u TEMPLATE %u MISSING", templ, missing);
             snprintf(line2, sizeof(line2), "%s: VTX OFF, CALIBRATE AGAIN",
                      !strcmp(s_dco_last_why, "carrier_detected") || !strcmp(s_dco_last_why, "need_vtx_off") ? "CARRIER" :
-                     !strcmp(s_dco_last_why, "timeout") ? "TIMEOUT" : "STOPPED");
+                     !strcmp(s_dco_last_why, "timeout") ? "TIMEOUT" :
+                     !strcmp(s_dco_last_why, "rows_unresolved") ? "ROWS UNRESOLVED" : "STOPPED");
         }
         printf("CAL_RESULT dc=%s why=%s template_rows=%u missing_rows=%u filter=%s\n", dc_ok ? "complete" : "incomplete",
                s_dco_last_why, templ, missing, s_filter_result);

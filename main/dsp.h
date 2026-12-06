@@ -129,6 +129,14 @@ static inline unsigned dsp_quiet_limit(int clip_pm)
     return DSP_QUIET_ENV_X100 + (unsigned)(clip_pm > 0 ? clip_pm : 0) * 2u / 5u;
 }
 
+/* A one-sided rail on either axis can hide noise behind a large DC offset. */
+static inline bool dsp_one_sided_rails(unsigned lo_i, unsigned hi_i, unsigned lo_q, unsigned hi_q)
+{
+    const bool one_i = lo_i < hi_i ? lo_i * 100u <= hi_i : hi_i * 100u <= lo_i;
+    const bool one_q = lo_q < hi_q ? lo_q * 100u <= hi_q : hi_q * 100u <= lo_q;
+    return one_i && one_q;
+}
+
 /* NULL when the bytes are receiver noise, else the reason. */
 static inline const char *dsp_quiet_reason(const uint8_t *s, size_t n, unsigned *env_out, int *clip_out)
 {
@@ -150,11 +158,8 @@ static inline const char *dsp_quiet_reason(const uint8_t *s, size_t n, unsigned 
      * DC search corrects, not a signal folding over both: "dc_rails" (board
      * 2026-10-27, I at -8 in every sample: the calibration that would have
      * fixed it stopped as "need_vtx_off"). */
-    if (rail * 10u > n * 3u) {
-        const bool one_i = lo_i < hi_i ? lo_i * 100u <= hi_i : hi_i * 100u <= lo_i;
-        const bool one_q = lo_q < hi_q ? lo_q * 100u <= hi_q : hi_q * 100u <= lo_q;
-        return one_i && one_q ? "dc_rails" : "rails";
-    }
+    if (rail * 10u > n * 3u)
+        return dsp_one_sided_rails(lo_i, hi_i, lo_q, hi_q) ? "dc_rails" : "rails";
     return env <= dsp_quiet_limit(clip) ? NULL : "envelope";
 }
 

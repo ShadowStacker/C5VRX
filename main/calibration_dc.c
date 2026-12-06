@@ -9,7 +9,17 @@
  * LP RAM: HP SRAM has under ~5 KB of boot headroom (board 2026-10-26: 5.2 KB
  * more static HP RAM left the USB console silent from boot). */
 #define DC_SERVO_ROW0 54u
-#define DC_SERVO_ROWS 36u
+#define DC_SERVO_TABLE_ROWS 36u        /* servo slots of the table rows G54..G89 */
+#define DC_LOW_STAGES 8u               /* RF stages under the table: G0, 10, 17, 25, 30, 38, 43, 47 */
+/* LOW DC serves stages 4-7 (G30-G53): behind an LNA medium carriers sit
+ * there; G0-G29 only carry very strong carriers (a 5+ cell circle), where
+ * the chip's own DC does no harm, and RAM is tight (heap_min fell to 840 B
+ * with all eight stages and their rows). One servo slot per served stage
+ * after the table rows (LP RAM: ~64 B a slot). */
+#define DC_LOW_STAGE_FIRST 4u
+#define DC_LOW_SLOTS (DC_LOW_STAGES - DC_LOW_STAGE_FIRST)
+#define DC_SERVO_ROWS (DC_SERVO_TABLE_ROWS + DC_LOW_SLOTS)
+#define DC_MODEL_ROWS DC_SERVO_TABLE_ROWS   /* the DC table rows G54..G89, index g - DC_SERVO_ROW0 (HP RAM) */
 #include "dc_servo.h"
 #include "flightlog_format.h"
 
@@ -76,6 +86,7 @@ static int64_t s_dco_ban_until[ARC_VENDOR_GAIN_MAX + 1u], s_dco_ban_len[ARC_VEND
 static uint32_t s_dco_unbans, s_dco_guard_deferred;
 static bool dc_servo_can_fix(unsigned g);
 static uint8_t s_dco_floor;
+static uint32_t s_dco_floor_promoted;
 static bool s_dco_dirty;
 uint32_t s_dco_searches;
 static uint32_t s_dco_hook_holds, s_dco_aborts, s_dco_carrier_searches;
@@ -134,15 +145,43 @@ static uint32_t s_dco_seeds;
 static dco_mask_t s_dco_templ;      /* rows of the current table that come from a template */
 static uint16_t s_dco_serving;      /* dco_filter_key() of the filter the current table is for */
 static bool s_dco_serving_valid;
-static int s_drift_offset[ARC_VENDOR_GAIN_MAX + 1u][2];   /* live trim per row (dco_post_gain) */
-static bool s_drift_set[ARC_VENDOR_GAIN_MAX + 1u];          /* the row has its own trim */
+/* Live trim per row (dco_post_gain): the shared DC model (dc_servo.h),
+ * shared + local; indexed by gain row. */
+static dc_model_t s_dc_model;
+static uint8_t s_adopt_run[ARC_VENDOR_GAIN_MAX + 1u];
+static uint8_t s_servo_rail_gain = UINT8_MAX;
+/* Model row of gain row g; DC_MODEL_ROWS (no row) under the DC table. */
+static inline unsigned mrow(unsigned g) { return g >= DC_SERVO_ROW0 && g - DC_SERVO_ROW0 < DC_MODEL_ROWS ? g - DC_SERVO_ROW0 : DC_MODEL_ROWS; }
+/* DC under the table (2026-11-14, EXPERIMENTAL > LOW DC): the rows of the
+ * lower RF stages had no DC hold at all, so the chip's own DC applied there,
+ * 1-2.6 cells off on the board at G46-G51 (blackbox session 389: 12 s
+ * without picture at 7-10 dB C/N behind a ~22 dB LNA, which puts medium
+ * carriers on those rows). Each low row is held on the chip's own bank-2
+ * codes, read once per table context in vendor mode, plus one live trim per
+ * RF stage, servoed on the carrier like the table rows. Bank 1 stays the
+ * chip's own there (phy.c pins it only inside the table span). RAM only,
+ * nothing stored. */
+#define DC_LOW_ROW0 30u                /* first row of stage 4 on the 5 GHz table (rows under it decode lower) */
+#define DC_LOW_ROWS (DC_SERVO_ROW0 - DC_LOW_ROW0)
+static int16_t s_low_base[DC_LOW_ROWS][2];
+static uint8_t s_low_base_ok[(DC_LOW_ROWS + 7u) / 8u];
+static int16_t s_low_trim[DC_LOW_SLOTS][2];
+static uint8_t s_low_slot_row[DC_LOW_SLOTS];
+static uint32_t s_low_holds, s_low_steps, s_low_read_fails;
 static uint32_t s_dco_reloads;      /* dco_select() loads of another table (each drops the trims) */
 static uint8_t s_dco_reload_why;    /* 1 none yet, 2 filter, 3 freq, 4 rows, 5 band, 6 IQ scale, 7 version */
 
 unsigned dco_template_rows(void) { return dco_mask_count(s_dco_templ, s_dco.lo, s_dco.hi); }
 
 /* A row measured on the own channel is no longer a template row. */
-static void dco_row_measured(unsigned g) { dco_mask_put(s_dco_templ, g, false); }
+static void dco_row_measured(unsigned g)
+{
+    const unsigned row = mrow(g);
+    if (row < DC_MODEL_ROWS && s_dco.e[g].valid == DCO_ROW_OK && dc_model_rebased(&s_dc_model, row))
+        dc_model_adopt(&s_dc_model, row, dco_mask_get(s_dco_templ, g));   /* a manual search replaced the rebased codes */
+    s_adopt_run[g] = 0;
+    dco_mask_put(s_dco_templ, g, false);
+}
 
 /* Rows stored before this check: a bad row becomes missing on load. */
 static unsigned dco_drop_bad(dco_table_t *t)
@@ -205,7 +244,8 @@ static void dco_preset_fill(void);
 /* Live DC fault: a row the servo cannot hold. It used to be silent (board
  * 2026-10-27: G83 off the ADC for minutes after a walk, the menu clean and
  * the calibration answering "VTX on"). Reasons: 1 the guard released a
- * held row, 2 a row's trim sits at its limit with the DC still off. Shown
+ * held row, 2 the DAC is at a rail with unresolved outward demand,
+ * 3 a row cannot be held and persistent DC saturates its sign share. Shown
  * as DC CAL! in the menu for DC_FAULT_SHOW_US after the last evidence, in
  * T (DC_FAULT) and once per episode in the flight log (DC_CAL_NEEDED). */
 #define DC_FAULT_SHOW_US 10000000LL
@@ -213,7 +253,10 @@ static void dco_preset_fill(void);
 static uint8_t s_dcf_reason, s_dcf_gain;
 static int64_t s_dcf_us;
 static uint32_t s_dcf_episodes;
-static const char *dc_fault_name(uint8_t r) { return r == 1 ? "released" : r == 2 ? "trim_limit" : "none"; }
+static const char *dc_fault_name(uint8_t r)
+{
+    return r == 1 ? "released" : r == 2 ? "trim_limit" : r == 3 ? "unheld_dc" : "none";
+}
 static bool dc_fault_live(void) { return s_dcf_reason && esp_timer_get_time() - s_dcf_us < DC_FAULT_SHOW_US; }
 static void dc_fault_mark(uint8_t reason, uint8_t g)
 {
@@ -249,9 +292,14 @@ void dco_select(void)
                        s_dco.iq_scale_sel != want.iq_scale_sel ? 6u : 7u;
     s_dco_serving = want.key;
     s_dco_serving_valid = true;
-    memset(s_drift_offset, 0, sizeof(s_drift_offset));   /* trims belong to the table they were made on */
+    dc_model_reset(&s_dc_model);   /* trims belong to the table they were made on */
+    memset(s_adopt_run, 0, sizeof(s_adopt_run));
+    s_servo_rail_gain = UINT8_MAX;
+    /* the chip's own low-row codes belong to the channel/filter too */
+    memset(s_low_base_ok, 0, sizeof(s_low_base_ok));
+    memset(s_low_trim, 0, sizeof(s_low_trim));
+    memset(s_low_slot_row, 0, sizeof(s_low_slot_row));
     receiver_dc_reset_all();
-    memset(s_drift_set, 0, sizeof(s_drift_set));
     dco_load_table(&want);
     dco_preset_fill();
 }
@@ -300,21 +348,17 @@ static void dco_load_table(const dco_want_t *w)
  * 2026-10-19, weak VTX after the live switch to MATCHED: G71 trimmed +8/+13
  * to 0.3 cells, while G77, never trimmed, sat at 3.9/3.5 cells for minutes
  * as Direct Gain moved between them, and the picture was gone. */
+/* Since 2026-11-14 the common part is a model term of its own (dc_servo.h
+ * dc_model_t): shared by every row, also after rows have their own trims. */
 static int dco_offset(unsigned g, unsigned axis)
 {
     if (g > ARC_VENDOR_GAIN_MAX) return 0;
-    if (s_drift_set[g]) return s_drift_offset[g][axis];
-    for (unsigned d = 1; d <= ARC_VENDOR_GAIN_MAX; ++d) {
-        if (g >= d && s_drift_set[g - d]) return s_drift_offset[g - d][axis];
-        if (g + d <= ARC_VENDOR_GAIN_MAX && s_drift_set[g + d]) return s_drift_offset[g + d][axis];
-    }
-    return 0;
+    return mrow(g) < DC_MODEL_ROWS ? dc_model_offset(&s_dc_model, mrow(g), axis, dco_mask_get(s_dco_templ, g)) : 0;
 }
 
 static int dco_trimmed(unsigned g, unsigned axis)
 {
-    const int v = s_dco.e[g].code[axis] + dco_offset(g, axis);
-    return v < 0 ? 0 : v > 511 ? 511 : v;
+    return dc_servo_dac_code(s_dco.e[g].code[axis] + dco_offset(g, axis));
 }
 
 /* DC base map in the firmware (main/dco_preset.h, tools/dco_preset.py):
@@ -345,11 +389,45 @@ static void dco_preset_fill(void)
                   s_dco.freq, cls, n, (unsigned)DCO_PRESET_BOARDS);
 }
 
+/* The LOW DC slot of row g (0..DC_LOW_SLOTS-1: its RF stage minus
+ * DC_LOW_STAGE_FIRST), -1 for the table rows, the stages LOW DC does not
+ * serve, a row the table cannot decode or LOW DC switched off. */
+static int dc_low_stage(unsigned g)
+{
+    if (experimental_get(EXP_LOW_DC) || g < DC_LOW_ROW0 || g >= DC_SERVO_ROW0 || g >= s_dco.lo) return -1;
+    arc_gain_tuple_t tuple;
+    if (!arc_gain_tuple_decode(rf_gain_table(), (uint8_t)g, &tuple) || tuple.rf_stage < DC_LOW_STAGE_FIRST ||
+        tuple.rf_stage >= DC_LOW_STAGES) return -1;
+    return (int)(tuple.rf_stage - DC_LOW_STAGE_FIRST);
+}
+static inline unsigned low_idx(unsigned g) { return g - DC_LOW_ROW0; }
+static inline bool low_base_ok(unsigned g) { return (s_low_base_ok[low_idx(g) >> 3] >> (low_idx(g) & 7u)) & 1u; }
+
+/* A low row: the chip's own bank-2 codes (read once, in vendor mode right
+ * after the gain write) plus its stage's live trim. */
+static bool dco_low_codes(uint8_t g, int code[2])
+{
+    const int st = dc_low_stage(g);
+    if (st < 0 || s_dco_banned[g] || s_dco.freq != rf_frequency_mhz()) return false;
+    if (!low_base_ok(g)) {
+        int pair[2];
+        if (phy_dco_held() || !phy_dco_read_pair(pair)) { ++s_low_read_fails; return false; }
+        s_low_base[low_idx(g)][0] = (int16_t)pair[0];
+        s_low_base[low_idx(g)][1] = (int16_t)pair[1];
+        s_low_base_ok[low_idx(g) >> 3] |= (uint8_t)(1u << (low_idx(g) & 7u));
+    }
+    for (unsigned a = 0; a < 2; ++a)
+        code[a] = dc_servo_dac_code(s_low_base[low_idx(g)][a] + s_low_trim[st][a]);
+    ++s_low_holds;
+    return true;
+}
+
 /* The codes gain g holds: its row (own, template or base map) with its live
- * trim. False = nothing to hold (the chip's own DC). */
+ * trim, or a low row (dco_low_codes). False = nothing to hold (the chip's own DC). */
 static bool dco_hold_codes(uint8_t g, int code[2], bool *preset)
 {
     *preset = false;
+    if (g < s_dco.lo && g < DC_SERVO_ROW0) return g >= DC_LOW_ROW0 && dco_low_codes(g, code);
     if (g < s_dco.lo || g > s_dco.hi || s_dco_banned[g] || s_dco.freq != rf_frequency_mhz() ||
         s_dco.e[g].valid != DCO_ROW_OK) return false;
     code[0] = dco_trimmed(g, 0);
@@ -475,9 +553,7 @@ static int noise_measurable(void)
         n += sizeof(buf);
     }
     if (n < 4u * sizeof(buf)) return NOISE_PROBE_FAILED;
-    unsigned ci = 0, cq = 0;
-    for (unsigned c = 0; c < 16u; ++c) { ci += hi[c] * 20u >= n; cq += hq[c] * 20u >= n; }
-    return ci >= 3u && cq >= 3u ? NOISE_MEASURABLE : NOISE_BELOW_STEP;
+    return cal_dco_noise_measurable(hi, hq, n) ? NOISE_MEASURABLE : NOISE_BELOW_STEP;
 }
 
 /* With a VTX on: a strong FM carrier lies on a circle around the true DC,
@@ -606,6 +682,10 @@ static int dco_quiet_search(uint8_t g, const int *seed)
                 s_dco.e[g].valid = 0;                /* not converged: missing, repaired from a neighbour */
                 printf("DCO row=%u not_converged residual=%d/%d\n", g, e.residual_mcells[0], e.residual_mcells[1]);
             }
+        } else if (s_dco.e[g].valid == DCO_ROW_FLOOR) {
+            /* This probe measured dither or clipping, so an old FLOOR
+             * result is no longer valid even if the fit did not converge. */
+            s_dco.e[g].valid = 0;
         }
         s_dco_found_us[g] = esp_timer_get_time();
         ++s_dco_searches;
@@ -670,6 +750,7 @@ static void dco_repair_rows(int64_t deadline)
 static const char *dco_quiet_rows(bool manual, bool refine, int64_t deadline, const char *line1, unsigned *done_out)
 {
     if (!receiver_pause("DCO_BATCH")) return "busy";
+    if (manual) s_dco_floor = 0;
     const uint8_t restore_gain = s_current_gain;
     s_dco_batch = true;
     const int64_t t0 = esp_timer_get_time();
@@ -677,7 +758,13 @@ static const char *dco_quiet_rows(bool manual, bool refine, int64_t deadline, co
                           dco_rows(0) + (refine ? dco_template_rows() : 0u);
     unsigned done = 0;
     const char *why = "done";
+    /* Rows over the useful top (receiver_gain_top): behind an external LNA
+     * the receiver noise folds there (board 2026-11-14: G72 and up), so a
+     * quiet search reads no DC and the carrier gate stops the whole run
+     * before the rows the edge uses (G50-G67). No gain model uses them. */
+    const int gtop = receiver_gain_top();
     for (int g = s_dco.hi; g >= (int)s_dco.lo; --g) {
+        if (g > gtop) continue;
         if (!manual && s_dco.e[g].valid && !(refine && dco_mask_get(s_dco_templ, (unsigned)g)))
             continue;                                             /* own codes or floor */
         char line2[48];
@@ -742,6 +829,19 @@ unsigned calibration_dc_needed(char *buf, size_t size)
     return bad || fault;
 }
 
+bool calibration_dc_full_recommended(void)
+{
+    if (calibration_dc_needed(NULL, 0)) return true;
+    if (!s_dco_serving_valid || s_dco.freq != rf_frequency_mhz() || s_dco_serving != live_filter_key()) return false;
+    unsigned measured = 0, templates = 0;
+    for (unsigned g = s_dco.lo; g <= s_dco.hi && g <= ARC_VENDOR_GAIN_MAX; ++g) {
+        if (s_dco.e[g].valid != DCO_ROW_OK) continue;
+        if (dco_mask_get(s_dco_templ, g)) ++templates;
+        else ++measured;
+    }
+    return templates > measured;
+}
+
 static void dc_health_print(void)
 {
     printf("CAL_HEALTH state=%s qualified=%u rejected=%u dc_mcells=%d/%d reason=%u "
@@ -777,16 +877,24 @@ void dco_startup(bool manual, int64_t deadline)
     const bool stale = dco_filter_stale(results,
         dco_filter_same(s_dco.filter_code, s_dco.filter_skirt, s_dco.filter_bw20, live.code, (int)live.skirt,
                         live.bw20));
-    if (stale && !dco_template_rows()) {
-        for (unsigned g = s_dco.lo; g <= s_dco.hi && g <= ARC_VENDOR_GAIN_MAX; ++g)
-            if (s_dco.e[g].valid) dco_mask_put(s_dco_templ, g, true);
+    const rf_filter_t stored = {s_dco.filter_code, (unsigned)s_dco.filter_skirt, s_dco.filter_bw20};
+    if (stale) {
+        if (!dco_template_rows()) {
+            for (unsigned g = s_dco.lo; g <= s_dco.hi && g <= ARC_VENDOR_GAIN_MAX; ++g)
+                if (s_dco.e[g].valid) dco_mask_put(s_dco_templ, g, true);
+        }
+        /* The template mask carries the provenance of borrowed rows. Record
+         * the destination now so newly measured rows survive a partial pass. */
+        s_dco.filter_code = live.code;
+        s_dco.filter_skirt = (int8_t)live.skirt;
+        s_dco.filter_bw20 = live.bw20;
         s_dco_dirty = true;
     }
     const unsigned templ = dco_template_rows();
     if (stale)
         printf("DCO startup filter_stale=1 table_bw20=%u table_code=%d table_skirt=%d live_bw20=%u live_code=%d "
-               "live_skirt=%u rows_to_measure=%u\n", (unsigned)s_dco.filter_bw20, (int)s_dco.filter_code,
-               (int)s_dco.filter_skirt, (unsigned)live.bw20, live.code, (unsigned)live.skirt, templ);
+               "live_skirt=%u rows_to_measure=%u\n", (unsigned)stored.bw20, stored.code,
+               (unsigned)stored.skirt, (unsigned)live.bw20, live.code, (unsigned)live.skirt, templ);
     /* Template rows from another channel are replaced only when the own
      * channel can be measured without a detour (VTX off at boot); rows of
      * another filter also go to a quiet channel. */
@@ -810,21 +918,17 @@ void dco_startup(bool manual, int64_t deadline)
         printf("DCO startup carrier=%u result=%s gain=%u missing_rows=%u (VTX off measures all rows)\n",
                carrier, ok ? "stored_current_row" : "skip", s_current_gain, missing);
     }
+    why = cal_dco_pass_result(why, dco_rows(0), dco_template_rows());
     const bool complete = !strcmp(why, "floor") || !strcmp(why, "done");
     s_dco_last_why = why;
     /* The noise floor ends the search before the last row: that is the
      * normal end, not a stall, so the bar completes and says so. */
     if (complete)
-        status_screen("DC CALIBRATED", "LOWER GAINS NEED NO DC CORRECTION", "", 100);
+        status_screen("DC CALIBRATED", !strcmp(why, "floor") ? "LOWER GAINS NEED NO DC CORRECTION" :
+                      "DC TABLE COMPLETE", "", 100);
     else
         status_screen("DC NOT COMPLETE", why, "USE MENU > CALIBRATE", -1);
     vTaskDelay(pdMS_TO_TICKS(800));
-    if (stale && complete && !dco_template_rows()) {
-        s_dco.filter_code = live.code;          /* every row now has a result in the live filter */
-        s_dco.filter_skirt = (int8_t)live.skirt;
-        s_dco.filter_bw20 = live.bw20;
-        s_dco_dirty = true;
-    }
     if (s_dco_dirty && dco_save()) s_dco_dirty = false;
     printf("DCO startup where=%s result=%s searched=%u rows=%u floor_rows=%u missing=%u template_rows=%u "
            "floor_from_gain=%u\n", where, why, done, dco_valid_rows(), dco_rows(DCO_ROW_FLOOR), dco_rows(0),
@@ -923,11 +1027,12 @@ void dco_startup_profiles(bool manual, int64_t deadline)
         for (unsigned k = 0; k < n; ++k) dup |= rf_filter_equal(todo[k], f);
         if (!dup) todo[n++] = f;
     }
+    const char *const live_why = s_dco_last_why;
     for (unsigned k = 0; k < n && esp_timer_get_time() < deadline; ++k) {
         printf("DCO startup profile_filter bw20=%u code=%d skirt=%u\n", (unsigned)todo[k].bw20, todo[k].code,
                (unsigned)todo[k].skirt);
         if (!rf_set_filter(todo[k])) continue;
-        receiver_set_gain(rf_gain_table()->max_index);
+        receiver_set_gain(receiver_gain_top());
         vTaskDelay(pdMS_TO_TICKS(50));
         dco_startup(manual, deadline);
         dco_ready_note();
@@ -936,6 +1041,7 @@ void dco_startup_profiles(bool manual, int64_t deadline)
         if (!rf_set_filter(live)) printf("DCO startup error: live filter not restored\n");
         dco_select();
     }
+    s_dco_last_why = live_why;
     for (unsigned k = 0; k < DCO_READY_MAX; ++k)
         if (s_dco_ready[k].freq)
             printf("DCO_READY freq=%u filter_key=%04x ready=%u\n", s_dco_ready[k].freq, s_dco_ready[k].key,
@@ -1011,15 +1117,14 @@ static int dc_trim_max(unsigned g) { return dco_mask_get(s_dco_templ, g) ? DC_TR
 #define DC_ADOPT_MCELLS 300
 #define DC_ADOPT_RUN 8u
 #define DC_ADOPT_RUN_CARRIER 16u
-static uint8_t s_adopt_run[ARC_VENDOR_GAIN_MAX + 1u];
 uint32_t s_dco_adopted;
 static bool s_dc_fault;
 static RTC_FAST_ATTR dc_servo_t s_servo;
-_Static_assert(DC_SERVO_ROW0 + DC_SERVO_ROWS == ARC_VENDOR_GAIN_MAX + 1u, "servo rows end at the table maximum");
+_Static_assert(DC_SERVO_ROW0 + DC_SERVO_TABLE_ROWS == ARC_VENDOR_GAIN_MAX + 1u, "table servo rows end at the table maximum");
 static bool s_servo_ready;
 /* No step: state (menu, scan, startup), row without codes or another table,
  * sampling phase not settled, PHY busy, write refused. */
-static uint32_t s_servo_skip[5], s_servo_estimates, s_servo_fast;
+static uint32_t s_servo_skip[5], s_servo_estimates, s_servo_fast, s_dco_rebased;
 static int s_servo_dc[2];      /* last mean of the active row (T DC_SERVO) */
 static int64_t s_servo_dc_us;  /* when s_servo_dc was measured */
 static bool s_servo_phase_hold; /* waiting for a settled sampling phase */
@@ -1042,13 +1147,17 @@ static void dc_trim_invalidate(void)
     ++s_gain_epoch; /* A physical DC change invalidates amplitude/CN evidence too. */
 }
 
-/* A row's codes changed (its own offset, or the offset an untrimmed row
- * takes from its nearest trimmed one): its sums no longer describe them. */
-static void servo_rows_changed(unsigned g)
+/* A row's codes changed (its own offset, the offset a template row inherits,
+ * or the shared part every row carries): their sums no longer describe them,
+ * and their last servo step is no evidence for the next mean. */
+static void servo_rows_changed(unsigned g, bool shared)
 {
     receiver_dc_reset_row((uint8_t)g);
-    for (unsigned r = s_dco.lo; r <= s_dco.hi && r <= ARC_VENDOR_GAIN_MAX; ++r)
-        if (!s_drift_set[r]) receiver_dc_reset_row((uint8_t)r);
+    for (unsigned r = s_dco.lo; r <= s_dco.hi && r <= ARC_VENDOR_GAIN_MAX; ++r) {
+        if (r == g || (!shared && ((mrow(r) < DC_MODEL_ROWS && s_dc_model.own[mrow(r)]) || !dco_mask_get(s_dco_templ, r)))) continue;
+        receiver_dc_reset_row((uint8_t)r);
+        if (r >= DC_SERVO_ROW0) dc_servo_forget_step(&s_servo, r - DC_SERVO_ROW0);
+    }
 }
 
 /* Write a step to the active row's DAC pair (one axis per write, checked
@@ -1084,20 +1193,128 @@ static bool servo_write_active(uint8_t g, const int step[2], int applied[2], boo
     return applied[0] || applied[1];
 }
 
-/* Whether the servo can still correct row g: running, a held row, and trim
- * left on both axes. A recommendation waits for it otherwise. */
+/* A full trim window can be recentered. The guard gives the live servo
+ * a chance to correct the row unless it has confirmed outward DAC saturation. */
 static bool dc_servo_can_fix(unsigned g)
 {
-    if (!s_servo_ready || s_dc_fault || s_servo_phase_hold || g < s_dco.lo || g > s_dco.hi || g > ARC_VENDOR_GAIN_MAX ||
-        s_dco.e[g].valid != DCO_ROW_OK || s_dco_banned[g]) return false;
-    const int lim = dc_trim_max(g);
-    return abs(dco_offset(g, 0)) < lim && abs(dco_offset(g, 1)) < lim;
+    if (!s_servo_ready || s_dc_fault || s_servo_phase_hold || g > ARC_VENDOR_GAIN_MAX || s_dco_banned[g])
+        return false;
+    if (g < s_dco.lo)
+        return dc_low_stage(g) >= 0 && low_base_ok(g) && phy_dco_held() &&
+               (s_servo_rail_gain != g || !dc_fault_live());
+    if (g > s_dco.hi || s_dco.e[g].valid != DCO_ROW_OK) return false;
+    if (s_servo_rail_gain != g || !dc_fault_live()) return true;
+    for (unsigned a = 0; a < 2; ++a) {
+        const int code = dco_trimmed(g, a);
+        if (code == 0 || code == 511) return false;
+    }
+    return true;
+}
+
+/* Low rows share one trim per RF stage. Act on the held row so each
+ * change updates the live DAC and the stage model together. */
+static void servo_low_row(void)
+{
+    const uint8_t g = s_current_gain;
+    const int st = dc_low_stage(g);
+    if (st < 0 || !low_base_ok(g) || s_dco_banned[g] || !phy_dco_held()) return;
+    const unsigned slot = DC_SERVO_TABLE_ROWS + (unsigned)st;
+    int64_t si, sq;
+    uint32_t samples, neg[2], need = DC_SERVO_MIN_SAMPLES, peek_neg[2], peek_n;
+    if (receiver_dc_peek_row(g, peek_neg, &peek_n) && peek_n >= DC_SERVO_FAST_SAMPLES &&
+        (dc_servo_saturated(dc_servo_pneg(peek_neg[0], peek_n)) || dc_servo_saturated(dc_servo_pneg(peek_neg[1], peek_n))))
+        need = DC_SERVO_FAST_SAMPLES;
+    if (!receiver_dc_take_row(g, need, &si, &sq, neg, &samples)) return;
+    if (samples < DC_SERVO_MIN_SAMPLES) {
+        si = si * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
+        sq = sq * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
+        neg[0] = (uint32_t)((uint64_t)neg[0] * DC_SERVO_MIN_SAMPLES / samples);
+        neg[1] = (uint32_t)((uint64_t)neg[1] * DC_SERVO_MIN_SAMPLES / samples);
+        samples = DC_SERVO_MIN_SAMPLES;
+    }
+    int dc[2];
+    if (!dc_servo_mean(si, sq, samples, dc) || g != s_current_gain) return;
+    const int pneg[2] = {dc_servo_pneg(neg[0], samples), dc_servo_pneg(neg[1], samples)};
+    s_servo_dc[0] = dc[0];
+    s_servo_dc[1] = dc[1];
+    s_servo_dc_us = esp_timer_get_time();
+    if (s_low_slot_row[st] != g) {
+        dc_servo_forget_step(&s_servo, slot);
+        s_low_slot_row[st] = g;
+    }
+    int step[2], raw[2];
+    bool rail = false;
+    dc_servo_decide_sign(&s_servo, slot, dc, pneg, step);
+    for (unsigned a = 0; a < 2; ++a) {
+        raw[a] = s_low_base[low_idx(g)][a] + s_low_trim[st][a];
+        rail |= dc_servo_at_rail(raw[a], step[a]) && abs(dc[a]) > DC_FAULT_DC_MCELLS;
+        step[a] = dc_servo_low_dac_step(raw[a], step[a]);
+    }
+    s_servo_rail_gain = rail ? g : UINT8_MAX;
+    if (rail) dc_fault_mark(2u, g);
+    if (!step[0] && !step[1]) return;
+
+    int applied[2];
+    bool fault = false;
+    const bool wrote = servo_write_active(g, step, applied, &fault);
+    if (fault) {
+        s_dc_fault = true;
+        (void)receiver_pause("DC_LIVE_RESTORE_FAILED");
+        printf("DC_SERVO fault=restore_failed gain=%u (low stage %d); gain owner paused\n", g, st + (int)DC_LOW_STAGE_FIRST);
+        const uint8_t code = 1;
+        flightlog_event(FLOG_E_FAULT, &code, 1);
+        return;
+    }
+    if (!wrote) { ++s_servo_skip[3]; return; }
+    for (unsigned a = 0; a < 2; ++a)
+        if (applied[a]) s_low_trim[st][a] += dc_servo_dac_code(raw[a]) + applied[a] - raw[a];
+    for (unsigned r = DC_LOW_ROW0; r < s_dco.lo && r < DC_SERVO_ROW0; ++r)
+        if (dc_low_stage(r) == st) receiver_dc_reset_row((uint8_t)r);
+    dc_servo_applied(&s_servo, slot, dc, applied);
+    ++s_low_steps;
+    ++s_servo_writes;
+}
+
+/* Backport of Triversity #32. Hold the chip's current codes first, then
+ * seed the template with the current model correction already absorbed. */
+static bool dco_promote_live_row(uint8_t g, uint32_t gain_epoch, const int dc[2])
+{
+    if (!phy_try_actuator(phy_generation())) return false;
+    int pair[2];
+    const bool held = g == s_current_gain && gain_epoch == s_gain_epoch &&
+                      s_servo_ctx.control == s_control_epoch && s_dco.freq == rf_frequency_mhz() &&
+                      s_dco_serving == live_filter_key() && quiet_owner() && !phy_dco_held() &&
+                      phy_dco_read_pair(pair) && phy_dco_hold(pair[0], pair[1]) == ESP_OK;
+    if (held) {
+        const unsigned row = mrow(g);
+        for (unsigned a = 0; a < 2; ++a) {
+            s_dco.e[g].code[a] = (int16_t)pair[a];
+            s_dco.e[g].residual_mcells[a] = (int16_t)dc[a];
+            s_dc_model.absorbed[row][a] = (int16_t)(s_dc_model.shared[a] +
+                                                   dc_model_local(&s_dc_model, row, a, true));
+        }
+        s_dco.e[g].valid = DCO_ROW_OK;
+        dco_mask_put(s_dco_templ, g, true);
+        if (g < s_dco_floor) s_dco_floor = g;
+        ++s_dco_floor_promoted;
+        dc_trim_invalidate();
+        receiver_dc_reset_row(g);
+    }
+    phy_end_actuator();
+    return held;
 }
 
 void servo_service(void)
 {
+    static uint32_t unheld_epoch;
+    static unsigned unheld_run;
+    if (unheld_epoch != s_gain_epoch) {
+        unheld_epoch = s_gain_epoch;
+        unheld_run = 0;
+    }
     if (!s_servo_ready) { dc_servo_init(&s_servo); s_servo_ready = true; }
     if (experimental_transfer_active() || s_dc_fault || s_startup || !quiet_owner() || rf_lane() != RF_LANE_ULTRAFINE) {
+        unheld_run = 0;
         ++s_servo_skip[0];
         return;
     }
@@ -1107,7 +1324,11 @@ void servo_service(void)
      * the IQ fully clipped. Correct DC only on a settled phase; F repairs it.
      * NOISE_LIMITED is no phase fault (every position reads the same noise). */
     if (!calibration_sphase_settled()) {
-        if (!s_servo_phase_hold) dc_servo_forget_all(&s_servo);
+        unheld_run = 0;
+        if (!s_servo_phase_hold) {
+            dc_servo_forget_all(&s_servo);
+            memset(s_adopt_run, 0, sizeof(s_adopt_run));
+        }
         s_servo_phase_hold = true;
         ++s_servo_skip[2];
         return;
@@ -1118,6 +1339,7 @@ void servo_service(void)
     if (s_servo_ctx.control != s_control_epoch || s_servo_ctx.reloads != s_dco_reloads ||
         s_servo_ctx.freq != rf_frequency_mhz() || s_servo_ctx.key != live_filter_key()) {
         dc_servo_forget_all(&s_servo);
+        unheld_run = 0;
         s_servo_ctx.control = s_control_epoch; s_servo_ctx.reloads = s_dco_reloads;
         s_servo_ctx.freq = rf_frequency_mhz(); s_servo_ctx.key = live_filter_key();
     }
@@ -1137,6 +1359,7 @@ void servo_service(void)
         if (receiver_dc_peek_row(g, peek_neg, &peek_n) && peek_n >= DC_SERVO_FAST_SAMPLES &&
             (dc_servo_saturated(dc_servo_pneg(peek_neg[0], peek_n)) || dc_servo_saturated(dc_servo_pneg(peek_neg[1], peek_n))))
             need = DC_SERVO_FAST_SAMPLES;
+        const uint32_t gain_epoch = s_gain_epoch;
         if (!receiver_dc_take_row(g, need, &si, &sq, neg, &samples)) continue;
         if (samples < DC_SERVO_MIN_SAMPLES) {     /* dc_servo_mean wants the full count: scale */
             si = si * (int64_t)DC_SERVO_MIN_SAMPLES / (int64_t)samples;
@@ -1151,73 +1374,104 @@ void servo_service(void)
         ++s_servo_estimates;
         if (g == s_current_gain) {
             s_servo_dc[0] = dc[0]; s_servo_dc[1] = dc[1]; s_servo_dc_us = esp_timer_get_time();
-            const int lim = dc_trim_max(g);
-            for (int a = 0; a < 2; ++a)
-                if (abs(dc[a]) > DC_FAULT_DC_MCELLS && abs(dco_offset(g, (unsigned)a)) >= lim) dc_fault_mark(2u, g);
+            const bool large = abs(dc[0]) > DC_FAULT_DC_MCELLS || abs(dc[1]) > DC_FAULT_DC_MCELLS;
+            if (large && s_dco.e[g].valid != DCO_ROW_OK && !s_dco_banned[g] &&
+                dco_promote_live_row(g, gain_epoch, dc)) {
+                unheld_run = 0;
+                dc_servo_forget_step(&s_servo, sr);
+                continue;  /* the next mean describes the held codes */
+            }
+            const bool railed = (abs(dc[0]) > DC_FAULT_DC_MCELLS && dc_servo_saturated(pneg[0])) ||
+                                (abs(dc[1]) > DC_FAULT_DC_MCELLS && dc_servo_saturated(pneg[1]));
+            if (railed && gain_epoch == s_gain_epoch && g == s_current_gain &&
+                s_obs_clip_pm >= 500 && !phy_dco_held()) {
+                if (unheld_run < 3u) ++unheld_run;
+                if (unheld_run == 3u) dc_fault_mark(3u, g);
+            } else {
+                unheld_run = 0;
+            }
         }
         if (s_dco.e[g].valid != DCO_ROW_OK || s_dco_banned[g]) {
+            s_adopt_run[g] = 0;
             ++s_servo_skip[1];
             dc_servo_forget_step(&s_servo, sr);
             continue;
         }
         const bool carrier = video_recent();
-        if (dco_mask_get(s_dco_templ, g) && abs(dc[0]) <= DC_ADOPT_MCELLS && abs(dc[1]) <= DC_ADOPT_MCELLS) {
+        const unsigned row = mrow(g);
+        bool templ = dco_mask_get(s_dco_templ, g);
+        if ((templ || dc_model_rebased(&s_dc_model, row)) && abs(dc[0]) <= DC_ADOPT_MCELLS && abs(dc[1]) <= DC_ADOPT_MCELLS) {
             if (++s_adopt_run[g] >= (carrier ? DC_ADOPT_RUN_CARRIER : DC_ADOPT_RUN)) {
-                /* Rows without their own trim inherit the nearest one's:
-                 * pin theirs before this row's trim goes into its codes. */
-                for (unsigned k = s_dco.lo; k <= s_dco.hi && k <= ARC_VENDOR_GAIN_MAX; ++k) {
-                    if (s_drift_set[k]) continue;
-                    s_drift_offset[k][0] = dco_offset(k, 0);
-                    s_drift_offset[k][1] = dco_offset(k, 1);
-                    s_drift_set[k] = true;
-                }
+                /* The trim goes into the row's codes; the model keeps its
+                 * offset and what its template neighbours inherit (no more
+                 * pinning every row: that stopped all sharing). */
                 for (int a = 0; a < 2; ++a) {
                     s_dco.e[g].code[a] = (int16_t)dco_trimmed(g, (unsigned)a);
                     s_dco.e[g].residual_mcells[a] = (int16_t)dc[a];
-                    s_drift_offset[g][a] = 0;
                 }
+                dc_model_adopt(&s_dc_model, row, templ);
                 const bool was_preset = dco_mask_get(s_dco_preset, g);
                 dco_row_measured(g);
                 dco_mask_put(s_dco_preset, g, false);
                 s_dco_dirty = true;
-                s_adopt_run[g] = 0;
-                ++s_dco_adopted;
-                printf("DCO row=%u adopted freq=%u codes=%d/%d from=%s on=%s (live servo)\n", g, s_dco.freq,
-                       s_dco.e[g].code[0], s_dco.e[g].code[1], was_preset ? "base_map" : "template",
-                       carrier ? "carrier" : "noise");
+                if (templ) ++s_dco_adopted;
+                printf("DCO row=%u %s freq=%u codes=%d/%d from=%s on=%s (live servo)\n", g,
+                       templ ? "adopted" : "rebase settled", s_dco.freq, s_dco.e[g].code[0], s_dco.e[g].code[1],
+                       was_preset ? "base_map" : templ ? "template" : "measured", carrier ? "carrier" : "noise");
+                templ = false;
             }
         } else {
             s_adopt_run[g] = 0;
         }
-        int step[2];
+        dc_model_note(&s_dc_model, row, dc, pneg[0] < DC_SERVO_PNEG_LO || pneg[0] > DC_SERVO_PNEG_HI ||
+                                          pneg[1] < DC_SERVO_PNEG_LO || pneg[1] > DC_SERVO_PNEG_HI);
+        int step[2], model_step[2], raw[2];
         dc_servo_decide_sign(&s_servo, sr, dc, pneg, step);
-        const int base[2] = {dco_offset(g, 0), dco_offset(g, 1)};
-        for (int a = 0; a < 2; ++a) {
-            const int lim = dc_trim_max(g);
-            if (base[a] + step[a] > lim) step[a] = lim - base[a];
-            if (base[a] + step[a] < -lim) step[a] = -lim - base[a];
+        const int limit = dc_trim_max(g);
+        bool rebased = false, rail = false;
+        for (unsigned a = 0; a < 2; ++a) {
+            const int base = s_dco.e[g].code[a];
+            raw[a] = base + dco_offset(g, a);
+            /* Recentre only the live window. Save codes and residual
+             * together after the same near-zero run used for adoption. */
+            const dc_model_step_t plan = dc_model_plan_step(&s_dc_model, row, a, base, templ, limit, step[a],
+                                                           abs(dc[a]) > DC_FAULT_DC_MCELLS);
+            rail |= plan.rail;
+            rebased |= plan.rebased;
+            model_step[a] = plan.trim_step;
+            step[a] = plan.dac_step;
         }
-        if (!step[0] && !step[1]) continue;
+        if (rebased) ++s_dco_rebased;
+        if (g == s_current_gain && phy_dco_held()) {
+            s_servo_rail_gain = rail ? g : UINT8_MAX;
+            if (rail) dc_fault_mark(2u, g);
+        }
+        if (!model_step[0] && !model_step[1]) continue;
         int applied[2] = {step[0], step[1]};
         bool fault = false;
         /* The active, held row is written now; any other row takes its new
          * codes at its next gain write (dco_post_gain). */
-        if (g == s_current_gain && phy_dco_held() && !servo_write_active(g, step, applied, &fault)) {
-            if (!fault) { ++s_servo_skip[3]; continue; }
-            s_dc_fault = true;
-            (void)receiver_pause("DC_LIVE_RESTORE_FAILED");
-            printf("DC_SERVO fault=restore_failed gain=%u; gain owner paused\n", g);
-            const uint8_t code = 1;
-            flightlog_event(FLOG_E_FAULT, &code, 1);
-            return;
+        if ((step[0] || step[1]) && g == s_current_gain && phy_dco_held()) {
+            const bool wrote = servo_write_active(g, step, applied, &fault);
+            if (fault) {
+                s_dc_fault = true;
+                (void)receiver_pause("DC_LIVE_RESTORE_FAILED");
+                printf("DC_SERVO fault=restore_failed gain=%u; gain owner paused\n", g);
+                const uint8_t code = 1;
+                flightlog_event(FLOG_E_FAULT, &code, 1);
+                return;
+            }
+            if (!wrote) { ++s_servo_skip[3]; continue; }
+            for (unsigned a = 0; a < 2; ++a)
+                if (applied[a] != step[a])
+                    model_step[a] = applied[a] ? dc_servo_dac_code(raw[a]) + applied[a] - raw[a] : 0;
         }
-        s_drift_offset[g][0] = base[0] + applied[0];
-        s_drift_offset[g][1] = base[1] + applied[1];
-        s_drift_set[g] = true;
-        servo_rows_changed(g);
+        const bool shared = dc_model_apply(&s_dc_model, row, model_step, templ);
+        servo_rows_changed(g, shared);
         dc_servo_applied(&s_servo, sr, dc, applied);
         ++s_servo_writes;
     }
+    servo_low_row();
 }
 static cal_persist_t s_dc_persist;
 
@@ -1313,7 +1567,7 @@ void noise_map_startup(int64_t deadline)
     /* Every row while the noise is real (it is the gain measurement of the
      * edge rows, gain.c dg_apply_measured_gain), every 3rd below. */
     bool fine = true;
-    for (int g = (int)rf_gain_table()->max_index; g >= 54 && esp_timer_get_time() < deadline; g -= fine ? 1 : 3) {
+    for (int g = (int)receiver_gain_top(); g >= 54 && esp_timer_get_time() < deadline; g -= fine ? 1 : 3) {
         const unsigned ck = (unsigned)g - NOISE_CACHE_LO;
         if (ck < NOISE_CACHE_ROWS && s_noise_cache[ck].time &&
             esp_timer_get_time() - s_noise_cache[ck].time <= 30000000LL &&
@@ -1506,16 +1760,30 @@ void cal_dc_print(rf_filter_t f)
            dco_mask_count(s_dco_preset, s_dco.lo, s_dco.hi), (unsigned long)s_dco_preset_holds);
     printf("DC_SERVO dc_mcells=%d/%d slope_mcells_per_code=%d/%d known=%u/%u pol_votes=%d/%d offset=%d/%d own_trim=%u "
            "steps=%lu writes=%lu estimates=%lu learned=%lu relearned=%lu sign_rejects=%lu turns=%lu forgotten=%lu "
-           "adopted=%lu urgent_wakes=%lu fast=%lu brackets=%lu skip=%lu/%lu/%lu/%lu/%lu fault=%u\n", s_servo_dc[0], s_servo_dc[1],
+           "adopted=%lu rebased=%lu floor_promoted=%lu urgent_wakes=%lu fast=%lu brackets=%lu skip=%lu/%lu/%lu/%lu/%lu fault=%u\n", s_servo_dc[0], s_servo_dc[1],
            s_servo.slope[0], s_servo.slope[1], s_servo.known[0], s_servo.known[1], s_servo.pol_votes[0],
            s_servo.pol_votes[1], dco_offset(s_current_gain, 0), dco_offset(s_current_gain, 1),
-           s_current_gain <= ARC_VENDOR_GAIN_MAX ? (unsigned)s_drift_set[s_current_gain] : 0u,
+           mrow(s_current_gain) < DC_MODEL_ROWS ? (unsigned)s_dc_model.own[mrow(s_current_gain)] : 0u,
            (unsigned long)s_servo.steps, (unsigned long)s_servo_writes, (unsigned long)s_servo_estimates,
            (unsigned long)s_servo.learned, (unsigned long)s_servo.relearned, (unsigned long)s_servo.sign_rejects,
-           (unsigned long)s_servo.turns, (unsigned long)s_servo.forgotten, (unsigned long)s_dco_adopted,
-           (unsigned long)s_dc_urgent_wakes, (unsigned long)s_servo_fast, (unsigned long)s_servo.brackets,
+           (unsigned long)s_servo.turns, (unsigned long)s_servo.forgotten, (unsigned long)s_dco_adopted, (unsigned long)s_dco_rebased,
+           (unsigned long)s_dco_floor_promoted, (unsigned long)s_dc_urgent_wakes, (unsigned long)s_servo_fast, (unsigned long)s_servo.brackets,
            (unsigned long)s_servo_skip[0], (unsigned long)s_servo_skip[1],
            (unsigned long)s_servo_skip[2], (unsigned long)s_servo_skip[3], (unsigned long)s_servo_skip[4], s_dc_fault);
+    printf("DC_MODEL shared=%d/%d shared_steps=%lu local_steps=%lu settled=%u strikes=%u (dc_servo.h: one DC shift common to "
+           "the rows plus a local part per template row)\n", s_dc_model.shared[0], s_dc_model.shared[1],
+           (unsigned long)s_dc_model.shared_steps, (unsigned long)s_dc_model.local_steps,
+           mrow(s_current_gain) < DC_MODEL_ROWS ? (unsigned)s_dc_model.settled[mrow(s_current_gain)] : 0u,
+           mrow(s_current_gain) < DC_MODEL_ROWS ? (unsigned)s_dc_model.strikes[mrow(s_current_gain)] : 0u);
+    {
+        const int st = dc_low_stage(s_current_gain);
+        printf("DC_LOW on=%u holds=%lu steps=%lu read_fails=%lu stage=%d trim=%d/%d base=%d/%d (rows G30-G53 under the DC table: "
+               "the chip's own codes plus one trim per RF stage; EXPERIMENTAL > LOW DC)\n",
+               !experimental_get(EXP_LOW_DC), (unsigned long)s_low_holds, (unsigned long)s_low_steps,
+               (unsigned long)s_low_read_fails, st >= 0 ? st + (int)DC_LOW_STAGE_FIRST : -1, st >= 0 ? s_low_trim[st][0] : 0, st >= 0 ? s_low_trim[st][1] : 0,
+               st >= 0 && low_base_ok(s_current_gain) ? s_low_base[low_idx(s_current_gain)][0] : -1,
+               st >= 0 && low_base_ok(s_current_gain) ? s_low_base[low_idx(s_current_gain)][1] : -1);
+    }
     printf("DCO_BAN unbans=%lu deferred_to_servo=%lu (a hold is released for 2-32 s only where the servo cannot trim it)\n",
            (unsigned long)s_dco_unbans, (unsigned long)s_dco_guard_deferred);
     printf("DCO_ADOPT disabled=manual_only\n");

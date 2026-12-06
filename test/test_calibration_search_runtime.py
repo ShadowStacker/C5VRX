@@ -97,6 +97,69 @@ int main(void) {
 }
 ''')
 
+    def test_live_dc_promotion(self):
+        source = (ROOT / 'main/calibration_dc.c').read_text()
+        body = source[source.index('static bool dco_promote_live_row('):source.index('void servo_service(')]
+        run_c(r'''
+#include <assert.h>
+#include <stdlib.h>
+#include "dc_servo.h"
+#define ESP_OK 0
+#define DCO_ROW_OK 1
+#define DCO_ROW_FLOOR 2
+static struct {
+    unsigned freq;
+    struct { int16_t code[2], residual_mcells[2]; unsigned valid; } e[84];
+} s_dco = {.freq=5865};
+static struct { uint32_t control; } s_servo_ctx = {3};
+static uint32_t s_control_epoch=3, s_gain_epoch=12, s_dco_floor_promoted;
+static unsigned s_dco_serving=4, s_current_gain=83, s_dco_floor=84, resets, invalidations;
+static bool s_dco_templ[84], held, locked, refuse, hold_fail;
+static dc_model_t s_dc_model;
+static unsigned mrow(unsigned g) { return g-54; }
+static unsigned rf_frequency_mhz(void) { return 5865; }
+static unsigned live_filter_key(void) { return 4; }
+static unsigned phy_generation(void) { return 1; }
+static bool quiet_owner(void) { return true; }
+static bool phy_try_actuator(unsigned gen) { assert(gen==1 && !locked); return locked=!refuse; }
+static void phy_end_actuator(void) { assert(locked); locked=false; }
+static bool phy_dco_held(void) { return held; }
+static bool phy_dco_read_pair(int pair[2]) { assert(locked); pair[0]=201; pair[1]=310; return true; }
+static int phy_dco_hold(int i, int q) {
+    assert(locked && i==201 && q==310);
+    if (hold_fail) return 1;
+    held=true;
+    return ESP_OK;
+}
+static void dco_mask_put(bool *mask, unsigned g, bool set) { mask[g]=set; }
+static void receiver_dc_reset_row(unsigned g) { assert(locked && g==s_current_gain); ++resets; }
+static void dc_trim_invalidate(void) { assert(locked); ++invalidations; ++s_gain_epoch; }
+''' + body + r'''
+int main(void) {
+    const int dc[2]={-3599,-2571};
+    const unsigned row=mrow(83);
+    s_dc_model.shared[0]=17;s_dc_model.shared[1]=-9;
+    s_dc_model.own[row-1]=true;s_dc_model.local[row-1][0]=34;s_dc_model.local[row-1][1]=-21;
+    for (unsigned missing=0;missing<2; ++missing) {
+        held=false;
+        s_dco.e[83].valid=missing ? 0 : DCO_ROW_FLOOR;
+        assert(!dco_promote_live_row(83,s_gain_epoch-1,dc));
+        assert(!dco_promote_live_row(82,s_gain_epoch,dc));
+        refuse=true;assert(!dco_promote_live_row(83,s_gain_epoch,dc));refuse=false;
+        hold_fail=true;assert(!dco_promote_live_row(83,s_gain_epoch,dc));hold_fail=false;
+        assert(!held && !locked && s_dco.e[83].valid==(missing ? 0 : DCO_ROW_FLOOR));
+        assert(dco_promote_live_row(83,s_gain_epoch,dc));
+        assert(held && !locked && s_dco.e[83].valid==DCO_ROW_OK && s_dco_templ[83]);
+        assert(s_dco.e[83].code[0]==201 && s_dco.e[83].code[1]==310);
+        assert(dc_model_offset(&s_dc_model,row,0,true)==0 && dc_model_offset(&s_dc_model,row,1,true)==0);
+        assert(dc_model_offset(&s_dc_model,row-1,0,true)==51);
+        assert(s_dco_floor==83);
+    }
+    assert(resets==2 && invalidations==2 && s_dco_floor_promoted==2);
+    return 0;
+}
+''')
+
     def test_actual_filter_measurement(self):
         source = ''.join(p.read_text() for p in sorted((ROOT/'main').glob('calibration*.c')))
         body = source[source.index('static bool measure_setting('):source.index('/* A channel is quiet')]
@@ -113,13 +176,14 @@ typedef struct {int code;unsigned skirt;bool bw20;} rf_filter_t;
 #define pdMS_TO_TICKS(x) (x)
 static unsigned s_cal_total, s_cal_done, waits, full, screen;
 static unsigned test_width=12000,test_nbw=12000,test_sw=12000,test_sn=12000;
-static bool applied=true,copied=true,carrier_input;
+static bool applied=true,copied=true,carrier_input,dc_rails;
 static void cal_status(void) {}
 static void vTaskDelay(unsigned n) {waits+=n;}
 static bool rf_set_filter(rf_filter_t f) {(void)f;return applied;}
 static bool noise_collect(cal_noise_t *a, unsigned n) {
     if(!copied)return false;
     a->got=n;a->env_sum=(carrier_input ? 1000u : 100u)*n;
+    a->rails=a->lo_i=dc_rails ? n*256u : 0;
     /* Construct a 64-bin rectangular PSD with known width/NBW. The test
      * below uses helper substitutions only at the FFT summary boundary. */
     if(n==24)++screen;else ++full;
@@ -128,7 +192,7 @@ static bool noise_collect(cal_noise_t *a, unsigned n) {
 #define dsp_psd_width_khz(x) ((x)[0]==24 ? test_sw : test_width)
 #define dsp_psd_nbw_khz(x) ((x)[0]==24 ? test_sn : test_nbw)
 static bool finish(const cal_noise_t *a,unsigned *w,unsigned *n,unsigned *e,int *c) {
-    assert(a->got==96);*w=test_width;*n=test_nbw;*e=a->env_sum/a->got;*c=0;return true;
+    assert(a->got==96);*w=test_width;*n=test_nbw;*e=a->env_sum/a->got;*c=cal_noise_clipping(a);return true;
 }
 #define cal_noise_finish finish
 static unsigned quiet_limit(int clip) {return dsp_quiet_limit(clip);}
@@ -150,6 +214,10 @@ int main(void) {
     applied=false;assert(measure_setting(f,&w,&n,&q,&c,best,&fault) && !q && !n);
     applied=true;copied=false;assert(!measure_setting(f,&w,&n,&q,&c,best,&fault));
     copied=true;carrier_input=true;assert(measure_setting(f,&w,&n,&q,&c,best,&fault) && c && !q);
+    dc_rails=true;
+    fault=false;
+    assert(measure_setting(f,&w,&n,&q,&c,best,&fault) && !c && !q && !w && !n && !fault);
+    assert(measure_setting(f,&w,&n,&q,&c,NULL,NULL) && !c && !q && !w && !n);
     puts("PASS: production filter rejects are ineligible, contenders/boundaries get 96 windows, discrepancy/failed copies/carrier gates");
 }
 ''')
@@ -226,6 +294,7 @@ static void receiver_resume(void) {}
 static void receiver_set_gain(uint8_t g) {(void)g;++writes;}
 static struct {int max_index;} table={83};
 #define rf_gain_table() (&table)
+static unsigned receiver_gain_top(void) {return (unsigned)table.max_index;}   /* bare board: the table maximum */
 static unsigned rf_frequency_mhz(void) {return 5865;}
 static unsigned live_filter_key(void) {return 42;}
 static bool copy_probe_window(uint8_t *s,void *n) {

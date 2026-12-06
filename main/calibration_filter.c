@@ -59,7 +59,7 @@ static bool noise_collect(cal_noise_t *a, unsigned windows)
     for (unsigned tries = 0; tries < windows * 3u && a->got < windows; ++tries) {
         vTaskDelay(1);   /* retain the existing filter collector cadence */
         if (!copy_probe_window(sample, NULL)) continue;
-        cal_noise_add(a, sample, sizeof(sample), measure_window(sample, sizeof(sample)).clip_pm);
+        cal_noise_add(a, sample, sizeof(sample));
     }
     return a->got == windows;
 }
@@ -104,9 +104,10 @@ static bool measure_setting(rf_filter_t f, unsigned *width, unsigned *nbw, bool 
     if (best_nbw) {
         if (!noise_collect(&a, 24u)) return false;
         const unsigned sw = dsp_psd_width_khz(a.psd), sn = dsp_psd_nbw_khz(a.psd);
-        env = a.env_sum / a.got; clip = a.clip_sum / (int)a.got;
-        if (cal_setting_carrier(env, clip)) { *carrier = true; return true; }
-        const bool contender = !cal_setting_quiet(env, clip) ||
+        env = a.env_sum / a.got; clip = cal_noise_clipping(&a);
+        const bool dc_rails = cal_noise_dc_rails(&a);
+        if (!dc_rails && cal_setting_carrier(env, clip)) { *carrier = true; return true; }
+        const bool contender = dc_rails || !cal_setting_quiet(env, clip) ||
             cal_filter_contender(sw, sn, FILTER_MIN_KHZ, best_nbw[0]) ||
             cal_filter_contender(sw, sn, FILTER_NARROW_KHZ, best_nbw[1]) ||
             cal_filter_contender(sw, sn, FILTER_WIDE_KHZ, best_nbw[2]);
@@ -116,14 +117,16 @@ static bool measure_setting(rf_filter_t f, unsigned *width, unsigned *nbw, bool 
             return true;
         }
         if (!noise_collect(&a, CAL_WINDOWS) || !cal_noise_finish(&a, width, nbw, &env, &clip)) return false;
-        if (!cal_filter_screen_agrees(sw, sn, *width, *nbw)) *screen_fault = true;
+        if (!cal_noise_dc_rails(&a) && !cal_filter_screen_agrees(sw, sn, *width, *nbw)) *screen_fault = true;
     } else if (!noise_collect(&a, CAL_WINDOWS) || !cal_noise_finish(&a, width, nbw, &env, &clip)) return false;
-    /* A setting with clipped noise is just not chosen; only a clearly
-     * non-noise envelope means a carrier appeared. */
-    *quiet = cal_setting_quiet(env, clip);
-    *carrier = cal_setting_carrier(env, clip);
-    printf("FILTER_CAL bw=%s code=%d skirt=%u width_khz=%u nbw_khz=%u env_x100=%u limit=%u clip_pm=%d\n",
-           f.bw20 ? "BW20" : "BW40", f.code, f.skirt, *width, *nbw, env, quiet_limit(clip), clip);
+    /* A rail-pinned probe can have a nearly constant envelope. It cannot
+     * measure bandwidth or establish that a carrier appeared. */
+    const bool dc_rails = cal_noise_dc_rails(&a);
+    *quiet = !dc_rails && cal_setting_quiet(env, clip);
+    *carrier = !dc_rails && cal_setting_carrier(env, clip);
+    if (dc_rails) *width = *nbw = 0;
+    printf("FILTER_CAL bw=%s code=%d skirt=%u width_khz=%u nbw_khz=%u env_x100=%u limit=%u clip_pm=%d dc_rails=%u\n",
+           f.bw20 ? "BW20" : "BW40", f.code, f.skirt, *width, *nbw, env, quiet_limit(clip), clip, (unsigned)dc_rails);
     return true;
 }
 
@@ -151,7 +154,7 @@ static bool find_quiet_channel(size_t original)
         if (ch == original) continue;
         if (abs((int)rf_channel_freq(ch) - (int)s_original_mhz) < 40) continue;
         if (rf_set_channel(ch) != ESP_OK) continue;
-        receiver_set_gain(rf_gain_table()->max_index);
+        receiver_set_gain(receiver_gain_top());   /* useful top: under an external LNA G83 folds */
         vTaskDelay(pdMS_TO_TICKS(50));
         if (channel_quiet()) return true;
     }
@@ -169,7 +172,7 @@ bool filter_calibrate(bool automatic)
     const rf_filter_t previous = rf_filter(), calibrated = {PHY_FILTER_CALIBRATED, 0, false};
     s_scan_active = true;              /* control loop and AFC stand aside */
     bool ok = rf_set_filter(calibrated);
-    receiver_set_gain(rf_gain_table()->max_index);
+    receiver_set_gain(receiver_gain_top());   /* useful top: under an external LNA G83 folds */
     vTaskDelay(pdMS_TO_TICKS(50));
     status_screen("CALIBRATING", "LOOKING FOR A QUIET CHANNEL", "ONE TIME ONLY, ABOUT 30 S", -1);
     const char *fail = ok ? NULL : "calibrated_bytes_not_applied";
@@ -412,7 +415,7 @@ void filter_measure_current(void)
     if (video_recent() || !receiver_pause("FILTER_CHECK")) return;
     const uint8_t restore = s_current_gain;
     const rf_filter_t live = rf_filter();
-    receiver_set_gain(rf_gain_table()->max_index);
+    receiver_set_gain(receiver_gain_top());
     const int64_t t0 = esp_timer_get_time();
     filter_blob_t cal = s_filter_cal;
     filter_xn_blob_t xn = s_filter_xn;
@@ -432,7 +435,8 @@ void filter_measure_current(void)
         int clip = 0;
         const bool quiet = noise_like();
         const bool ok = quiet && rf_filter_applied() && noise_collect(&a, CAL_WINDOWS) &&
-            cal_noise_finish(&a, &width, &nbw, &env, &clip) && cal_setting_quiet(env, clip) && width && nbw;
+            cal_noise_finish(&a, &width, &nbw, &env, &clip) && !cal_noise_dc_rails(&a) &&
+            cal_setting_quiet(env, clip) && width && nbw;
         if (ok) {
             *dst[k] = (filter_entry_t){1u, f.bw20, f.skirt, f.code, (uint16_t)width, (uint16_t)nbw};
             if (k == 0u) { last_w = width; last_n = nbw; }
