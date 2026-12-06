@@ -131,12 +131,16 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
         run: |
           # Main builds are 5.0.<run number> (immutable tag c5vrx5-v5.0.N);
-          # PR builds share one mutable channel per PR.
+          # PR builds share one mutable channel per PR. Builds outside
+          # Twotoz/C5VRX (the fast-scan fork) say so in the version the
+          # menu's EXIT card shows; their run numbers are the fork's own.
+          fork=""
+          if [[ "$GITHUB_REPOSITORY" != "Twotoz/C5VRX" ]]; then fork="-fastscan"; fi
           if [[ -n "$PR_NUMBER" ]]; then
-            echo "version=5.0.0-pr.${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "version=5.0.0-pr.${PR_NUMBER}${fork}" >> "$GITHUB_OUTPUT"
             echo "tag=c5vrx5-pr-${PR_NUMBER}" >> "$GITHUB_OUTPUT"
           else
-            echo "version=5.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+            echo "version=5.0.${GITHUB_RUN_NUMBER}${fork}" >> "$GITHUB_OUTPUT"
             echo "tag=c5vrx5-v5.0.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
           fi
       - name: Host tests (quiet test, VTX deviation profile, dropout classifier, AFC, gain fade)
@@ -156,6 +160,8 @@ jobs:
           /tmp/test_no_signal_raster
           cc -O2 -std=c11 -Wall -Wextra -Werror -I../main test_menu_ui.c ../main/menu_ui.c -o /tmp/test_menu_ui
           /tmp/test_menu_ui
+          cc -O2 -std=c11 -Wall -Wextra -Werror -I../main test_scan_logic.c -lm -o /tmp/test_scan_logic
+          /tmp/test_scan_logic | tail -1
           python3 ../tools/menu_font.py --check
           python3 ../tools/dco_preset.py --check ../main/dco_preset.h ../research/data/dco_preset_2026-10-26/*.txt
           cc -O2 -std=c11 -Wall -Wextra -Werror -I../main test_agc_table.c ../main/arc_phy.c -o /tmp/test_agc_table
@@ -359,9 +365,12 @@ jobs:
             title="C5VRX-5 v${VERSION}"
             flags=(--latest)   # main builds are the repository's Latest release
           fi
+          notes="C5VRX-5 ${VERSION} at ${BUILD_SHA}. Use Full firmware when switching from another generation."
+          if [[ "$repo" != "Twotoz/C5VRX" ]]; then
+            notes="$(printf '%s\n\n%s' "$notes" "Fork build with the fast and thorough scans (see README). Not an official C5VRX release: C5VRX is by Twotoz and the C5VRX contributors, https://github.com/Twotoz/C5VRX; official website and Discord invite: https://twotoz.github.io/C5VRX/ (GPL-3.0-only).")"
+          fi
           gh release create "$TAG" release/* --repo "$repo" --target "$BUILD_SHA" --title "$title" \
-            "${flags[@]}" \
-            --notes "C5VRX-5 ${VERSION} at ${BUILD_SHA}. Use Full firmware when switching from another generation."
+            "${flags[@]}" --notes "$notes"
   publish-hwx:
     # Host tests run in build: an experiment is only published beside a passing production build.
     needs: [hwx-list, build, build-hwx]

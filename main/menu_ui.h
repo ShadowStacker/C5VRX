@@ -21,6 +21,9 @@ enum { MENU_BAND, MENU_CHANNEL, MENU_SCAN, MENU_VIDEO, MENU_FILTER, MENU_OUTPUT,
 /* CALIBRATE submenu (hold on CALIBRATE): QUICK = the active filter and its
  * DC rows (console F), FULL = every filter class (console B), BACK. */
 enum { MENU_CAL_QUICK, MENU_CAL_FULL, MENU_CAL_BACK, MENU_CAL_ITEMS };
+/* SCAN submenu (hold on SCAN; fork): SCAN NOW = the menu scan (console s),
+ * one ON/OFF row per band for every scan (fast, thorough, menu), BACK. */
+enum { MENU_SCANSUB_NOW, MENU_SCANSUB_BAND0, MENU_SCANSUB_BACK = MENU_SCANSUB_BAND0 + 6, MENU_SCANSUB_ITEMS };
 
 /* DAC codes (blanking 20, sync 0 never appears in the UI rows). */
 enum {
@@ -63,6 +66,10 @@ typedef struct {
     /* Scan. */
     bool scan_active;
     unsigned scan_progress;         /* 0..100 */
+    bool scan_open;                 /* SCAN submenu (fork) */
+    unsigned scan_cursor;           /* MENU_SCANSUB_* */
+    uint8_t scan_bands;             /* scan_logic.h band mask, 0 = all */
+    const char *const *band_names;  /* "RACEBAND R"..., band_count of them; NULL: letters */
     /* Video standard. */
     int std_mode;                   /* 0 AUTO, 1 NTSC, 2 PAL (std_mode_t) */
     bool std_out_pal;               /* standard the menu itself emits */

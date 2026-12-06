@@ -280,9 +280,16 @@ open the menu (menu: select).
 > does the same. Each full lap logs `FASTSCAN sweep=… ms=… per_channel_us=…`
 > on the serial console. The slower "strongest wins" SCAN is still in the
 > menu and on `s`.
-> Both scans cover all 48 channels, including R8, E6, E7 and E8. Those
-> four sit above Espressif's documented C5 range (5885 MHz) and are not
-> characterised; E7 gave consistent false positives in the fast scan.
+> **Choosing the bands:** in the menu, hold on **SCAN** to open
+> **SCAN BANDS**: SCAN NOW (the menu's own scan), one ON/OFF row per band
+> (R, A, B, E, F, L) and BACK. Every scan (fast, thorough and SCAN NOW)
+> covers only the bands that are ON; the SCAN row shows them (`ALL`, or
+> letters such as `RF`). The choice is kept across reboots, and the last
+> band cannot be switched off. All six bands are on by default (48
+> channels), including R8, E6, E7 and E8: those four sit above Espressif's
+> documented C5 range (5885 MHz) and are not characterised, and E7 gave
+> consistent false positives in the fast scan. Switching off bands you
+> don't fly makes a fast-scan lap shorter.
 >
 > **Thorough scan: hold SCAN for 0.6 s** (console `K`). Meant for two or
 > more drones on at once, where the fast scan can stop on a channel that
@@ -297,7 +304,20 @@ open the menu (menu: select).
 > strongest VTX; if you are already on one, it goes to the next one up in
 > frequency, so holding SCAN again steps through the drones. The FOUND
 > screen shows `VTX 1 OF 2`. It takes about 2–4 s; a SCAN or BOOT press
-> cancels it. Every step is logged as `THOROUGH …` on the serial console.
+> cancels it. Every step is logged as `THOROUGH …` on the serial console,
+> with the rule that accepted or dropped each channel. The decisions live
+> in `main/scan_logic.h` and are tested on a PC by `test/test_scan_logic.c`
+> (two drones 40 MHz apart, a 20 MHz neighbour, filter-edge leaks, mixing
+> products, band choice), which runs in CI before every firmware build.
+>
+> **Getting firmware for this fork:** every push to `main` that changes
+> the firmware is built by GitHub Actions and published under
+> [Releases](https://github.com/ShadowStacker/C5VRX/releases) as
+> `c5vrx5-v5.0.N`, with its version ending in `-fastscan` (shown on the
+> menu's EXIT card). Flash `c5vrx5_merged.bin` from the release at
+> offset 0x0. These releases are this fork's own builds, numbered by the
+> fork; they are not official C5VRX releases, and the official web flasher
+> does not list them.
 >
 > **Why D10:** D0, D1 and D2 carry the receiver's internal IQ signals and
 > must stay unconnected; D3 is a boot strapping pin. D10 is free unless the

@@ -198,6 +198,7 @@ bool control_prepare(void); /* reserve control stack/TCB and command queue befor
 video_standard_t menu_standard(void);
 void control_print(void);
 void control_print_beat(void);   /* STATUS line every 2 s (console.c) */
+uint8_t control_scan_bands(void);   /* scan_logic.h band mask the scans honour (fork, NVS scanbands) */
 
 /* ---- calibration*.c (module-internal: calibration_internal.h) ---- */
 void calibration_start(void);
@@ -284,6 +285,7 @@ extern volatile int s_menu_cursor;
 extern volatile int s_exp_sub; /* -1 closed, else EXP_* */
 extern bool s_exp_failed;
 extern volatile int s_cal_sub;   /* CALIBRATE submenu cursor, -1 = closed */
+extern volatile int s_scan_sub;  /* SCAN submenu cursor (fork), -1 = closed */
 bool menu_open(void);
 void menu_close(void);
 void menu_render(void);

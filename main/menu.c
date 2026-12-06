@@ -35,6 +35,7 @@ volatile int s_menu_cursor;
 volatile int s_exp_sub = -1;
 bool s_exp_failed;
 volatile int s_cal_sub = -1;   /* MENU_CAL_* while the CALIBRATE submenu is open */
+volatile int s_scan_sub = -1;  /* MENU_SCANSUB_* while the SCAN submenu is open (fork) */
 /* Status screen: a full-screen message on the menu raster (calibration). */
 static volatile bool s_status;
 static char s_status_title[40], s_status_line1[48], s_status_line2[48];
@@ -183,12 +184,16 @@ void menu_render(void)
     const int selected = profile_selected(), active = profile_active();
     static const char *const s_class[PROFILES] = {"NORMAL", "NARROW", "NARROW", "WIDE", "XNARROW"};
     const int dev = profile_live_deviation_x100();   /* what AUTO would pick from the measured VTX */
+    static const char *s_band_names[FPV_BANDS];   /* SCAN submenu rows (fork) */
+    for (unsigned b = 0; b < FPV_BANDS; ++b) s_band_names[b] = rf_band_name(b);
     menu_view_t v = {
         .clock_d10 = experimental_clock_d10(),
         .exp_open = s_exp_sub >= 0, .exp_cursor = s_exp_sub < 0 ? 0 : (unsigned)s_exp_sub,
         .exp_active = experimental_mask() != 0, .exp_failed = s_exp_failed || experimental_phy_failed(),
         .exp_reboot = experimental_reboot_needed(), .exp_coarse = rf_lane() != RF_LANE_ULTRAFINE,
         .cursor = s_menu_cursor, .cal_sub = s_cal_sub,
+        .scan_open = s_scan_sub >= 0, .scan_cursor = s_scan_sub < 0 ? 0u : (unsigned)s_scan_sub,
+        .scan_bands = control_scan_bands(), .band_names = s_band_names,
         .cal_full_recommended = s_cal_sub >= 0 && calibration_dc_full_recommended(),
         .channel = ch->name, .freq_mhz = ch->freq_mhz,
         .band = index / 8u, .channel_in_band = index % 8u, .band_name = rf_band_name(index / 8u),
@@ -346,6 +351,7 @@ void menu_close(void)
     free_nodes();       /* GDMA no longer references the chain */
     s_menu_active = false;
     s_cal_sub = -1;
+    s_scan_sub = -1;
     s_exp_sub = -1;
     s_exp_failed = false;
     s_dac_step = DAC_STEP_PATTERN;

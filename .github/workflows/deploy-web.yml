@@ -26,10 +26,13 @@ concurrency:
 jobs:
   deploy:
     name: Deploy GitHub Pages Site
+    # The web flasher is published from Twotoz/C5VRX only; a fork (such as
+    # the fast-scan fork) publishes releases, not a second flasher site.
     if: >-
+      github.repository == 'Twotoz/C5VRX' && (
       github.event_name != 'workflow_run' ||
       (github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository)
+       github.event.workflow_run.head_repository.full_name == github.repository))
     runs-on: ubuntu-latest
     environment:
       name: github-pages

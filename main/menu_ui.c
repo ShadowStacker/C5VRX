@@ -7,6 +7,7 @@
  * deviation and AFC; EXIT: firmware), and says in one word what a long
  * press does. One button: press = next row, hold = change it. */
 #include "menu_ui.h"
+#include "scan_logic.h"
 #include <stdio.h>
 #include <string.h>
 #include "dac_check.h"
@@ -181,6 +182,17 @@ static void row_value(const menu_view_t *v, int item, const char **value, const 
         *value = band;
         break;
     case MENU_CHANNEL: *value = v->channel; break;
+    case MENU_SCAN: {   /* the bands every scan covers (fork) */
+        static char bands[SCAN_BANDS + 1];
+        const uint8_t mask = scan_bands_valid(v->scan_bands);
+        unsigned n = 0;
+        if (mask != SCAN_BANDS_ALL)
+            for (unsigned b = 0; b < SCAN_BANDS && b < v->band_count; ++b)
+                if (mask >> b & 1u) bands[n++] = v->band_letters[b];
+        bands[n] = 0;
+        *value = n ? bands : "ALL";
+        break;
+    }
     case MENU_VIDEO:
         *value = v->std_mode == 1 ? "NTSC" : v->std_mode == 2 ? "PAL" : "AUTO";
         if (v->std_mode == 0) *note = v->detected_valid ? (v->detected_pal ? "PAL" : "NTSC") : "--";
@@ -364,6 +376,56 @@ static void card_cal(const menu_view_t *v)
     text_box(lines[k][2], CARD_X, 33, CARD_W, ALIGN_LEFT, FONT_TEXT, MENU_INK_DIM);
 }
 
+/* SCAN submenu (fork): SCAN NOW, one ON/OFF row per band, BACK. Eight
+ * rows under the title, in the EXPERIMENTAL list's style. */
+static const char *scan_row_label(const menu_view_t *v, unsigned i, char *buf, size_t size)
+{
+    if (i == MENU_SCANSUB_NOW) return "SCAN NOW";
+    if (i == MENU_SCANSUB_BACK) return "BACK";
+    const unsigned b = i - MENU_SCANSUB_BAND0;
+    if (v->band_names && b < v->band_count) return v->band_names[b];
+    snprintf(buf, size, "BAND %c", b < v->band_count ? v->band_letters[b] : '?');
+    return buf;
+}
+
+static void scan_list(const menu_view_t *v)
+{
+    text_box("SCAN BANDS", 9, 1, LIST_W - 18, ALIGN_LEFT, FONT_TEXT, MENU_INK_DIM);
+    const uint8_t mask = scan_bands_valid(v->scan_bands);
+    for (unsigned i = 0; i < MENU_SCANSUB_ITEMS; ++i) {
+        const int y = 8 + (int)i * LIST_PITCH;
+        const bool on = i == v->scan_cursor;
+        if (on) pill(0, y - 1, LIST_W, 7, MENU_INK_WHITE);
+        char buf[16];
+        text_box(scan_row_label(v, i, buf, sizeof(buf)), 9, y, 138, ALIGN_LEFT, FONT_TEXT, on ? MENU_INK_BLACK : MENU_INK_GREY);
+        if (i >= MENU_SCANSUB_BAND0 && i < MENU_SCANSUB_BACK) {
+            const bool enabled = mask >> (i - MENU_SCANSUB_BAND0) & 1u;
+            text_box(enabled ? "ON" : "OFF", 148, y, LIST_W - 156, ALIGN_RIGHT, FONT_TEXT,
+                     on ? MENU_INK_BLACK : enabled ? MENU_INK_WHITE : MENU_INK_DIM);
+        }
+    }
+}
+
+static void card_scan_sub(const menu_view_t *v)
+{
+    const uint8_t mask = scan_bands_valid(v->scan_bands);
+    const unsigned i = v->scan_cursor;
+    char buf[24];
+    if (i == MENU_SCANSUB_NOW) {
+        text_box("STRONGEST", CARD_X, 14, CARD_W, ALIGN_LEFT, FONT_TEXT, MENU_INK_WHITE);
+        text_box("CHANNEL WINS", CARD_X, 22, CARD_W, ALIGN_LEFT, FONT_TEXT, MENU_INK_GREY);
+    } else if (i == MENU_SCANSUB_BACK) {
+        text_box("MAIN MENU", CARD_X, 14, CARD_W, ALIGN_LEFT, FONT_TEXT, MENU_INK_WHITE);
+    } else {
+        const bool enabled = mask >> (i - MENU_SCANSUB_BAND0) & 1u;
+        text_box(enabled ? "SCANNED" : "SKIPPED", CARD_X, 14, CARD_W, ALIGN_LEFT, FONT_TEXT, MENU_INK_WHITE);
+        if (enabled && scan_bands_count(mask) == 1u)
+            text_box("LAST BAND ON", CARD_X, 22, CARD_W, ALIGN_LEFT, FONT_TEXT, MENU_INK_GREY);
+    }
+    snprintf(buf, sizeof(buf), "%u CHANNELS", scan_bands_count(mask) * SCAN_BAND_CHANNELS);
+    text_box(buf, CARD_X, 33, CARD_W, ALIGN_LEFT, FONT_TEXT, MENU_INK_DIM);
+}
+
 /* EXIT: which build is running. */
 static void card_info(const menu_view_t *v)
 {
@@ -405,9 +467,11 @@ static const char *hold_action(const menu_view_t *v)
     if (v->exp_open) return v->exp_cursor == EXP_BACK ? "BACK" : v->exp_cursor == EXP_RESET ? "RESET" :
                             v->exp_cursor == EXP_DAC ? "STEP" : "NEXT";
     if (v->cal_sub >= 0) return v->cal_sub == MENU_CAL_BACK ? "BACK" : "START";
+    if (v->scan_open) return v->scan_cursor == MENU_SCANSUB_NOW ? (v->scan_active ? NULL : "SCAN") :
+                             v->scan_cursor == MENU_SCANSUB_BACK ? "BACK" : "CHANGE";
     switch (v->cursor) {
     case MENU_BAND: case MENU_CHANNEL: case MENU_FILTER: case MENU_DFILT: case MENU_OUTPUT: case MENU_GAIN: case MENU_DEMOD: return "NEXT";
-    case MENU_SCAN: return v->scan_active ? NULL : "SCAN";
+    case MENU_SCAN: return v->scan_active ? NULL : "OPEN";
     case MENU_VIDEO: case MENU_AFC: return "CHANGE";
     case MENU_CALIBRATE: case MENU_EXPERIMENTAL: return "OPEN";
     case MENU_DAC: return "STEP";
@@ -422,6 +486,7 @@ void menu_ui_render(menu_ui_rows_t ui, const menu_view_t *v)
     memset(ui, MENU_INK_BLACK, sizeof(menu_ui_rows_t));
     if (v->exp_open) exp_list(v);
     else if (v->cal_sub >= 0) cal_list(v);
+    else if (v->scan_open) scan_list(v);
     else list(v);
     pill(CARD_X - 7, 0, W - CARD_X + 7, H, MENU_INK_PANEL);
     card_status(v);
@@ -444,6 +509,7 @@ void menu_ui_render(menu_ui_rows_t ui, const menu_view_t *v)
     else if (v->cal_sub >= 0) card_cal(v);
     else if (v->cursor == MENU_DAC) card_dac(v);
     else if (v->scan_active) card_scan(v);
+    else if (v->scan_open) card_scan_sub(v);
     else if (v->cursor == MENU_FILTER) card_filter(v);
     else if (v->cursor == MENU_EXIT) card_info(v);
     else card_tuning(v);

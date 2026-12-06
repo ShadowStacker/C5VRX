@@ -117,6 +117,20 @@ int main(int argc, char **argv)
         snprintf(name, sizeof(name), "cal_sub_%d", k);
         menu_ui_render(ui, &v); check(name, false);
     }
+    /* SCAN submenu (fork): every row, all bands, one band (the last stays
+     * on), and without band names; the SCAN row's band letters. */
+    static const char *const band_names[6] = {"RACEBAND R", "BOSCAM A", "BOSCAM B", "BOSCAM E", "FATSHARK F", "LOWBAND L"};
+    static const uint8_t masks[] = {0x3f, 0x10, 0x15, 0x00};
+    for (unsigned m = 0; m < sizeof(masks); ++m)
+        for (unsigned k = 0; k < MENU_SCANSUB_ITEMS; ++k) {
+            v = base(); v.cursor = MENU_SCAN; v.scan_open = true; v.scan_cursor = k; v.scan_bands = masks[m];
+            v.band_names = m == 3 ? NULL : band_names;
+            snprintf(name, sizeof(name), "scan_sub_%02x_%u", masks[m], k);
+            menu_ui_render(ui, &v); check(name, false);
+        }
+    v = base(); v.cursor = MENU_SCAN; v.scan_bands = 0x15; menu_ui_render(ui, &v); check("scan_bands_rbf", false);
+    v = base(); v.cursor = MENU_SCAN; v.scan_open = true; v.scan_active = true; v.scan_progress = 40;
+    menu_ui_render(ui, &v); check("scan_sub_running", false);
     /* Scrolling: the cursor row is drawn (white pill) at every position. */
     for (int i = 0; i < MENU_ITEMS; ++i) {
         v = base(); v.cursor = i; menu_ui_render(ui, &v);
