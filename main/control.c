@@ -540,6 +540,270 @@ static void fast_scan(void)
     after_retune();
 }
 
+/* ---- Thorough scan (SCAN button held 0.6 s, console K) --------------------
+ * With two or more VTXs on, the fast scan can stop on a channel that only
+ * carries another VTX's skirt: between two VTXs ~40 MHz apart a channel
+ * sees both carriers ~20 MHz off, both alias to "centred" (the offset
+ * estimate wraps every 20 MHz) and their summed power can beat either real
+ * channel in the fast scan's +-45 MHz comparison; and two strong VTXs mix in
+ * the front end (third-order products at 2f1-f2, 2f2-f1) into extra FM
+ * carriers. Either gives a black-and-white or noisy copy of one drone.
+ *
+ * The thorough scan measures first and decides afterwards:
+ * 1. Survey: every distinct in-range table frequency is measured at its own
+ *    highest unclipped gain (so a near and a far VTX are both measured
+ *    linearly, IMD kept low), referred to the pin with Direct Gain's model
+ *    as rx_level.h does, and checked for centred video (median of three).
+ * 2. Peaks: a channel is a VTX only where its power is the maximum within
+ *    +-15 MHz. The table frequencies in 5645-5885 MHz lie 1-13 MHz apart, so
+ *    a skirt or between-two-VTX channel always has a closer, stronger
+ *    neighbour. Each peak is re-measured against its neighbours at one gain
+ *    (the model is only +-1 dB above G54), then the synthesizer is moved
+ *    -2.5/+2.5 MHz: a centred carrier changes little, a carrier on the
+ *    filter skirt changes a lot (sparse L band, band edges).
+ * 3. Third-order products: a peak at 2A-B (+-5 MHz) of two stronger peaks
+ *    and at least 6 dB under both is dropped.
+ * Then it locks on to the strongest VTX, or, when the current channel is
+ * already one of them, the next one up in frequency: holding SCAN again
+ * steps through the drones. ~2-4 s.
+ *
+ * Modification of C5VRX (https://github.com/Twotoz/C5VRX): thorough scan. */
+#define SURVEY_POINTS        FPV_CHANNELS
+#define SURVEY_SETTLE_MS     8u     /* after a retune */
+#define SURVEY_GAIN_MS       4u     /* after a gain write */
+#define SURVEY_WINDOWS       4u     /* control windows per power reading */
+#define SURVEY_PEAK_MHZ      15u    /* a VTX is the strongest within this */
+#define SURVEY_STAGE1_DB_X10 30     /* survey tolerance across gain rows */
+#define SURVEY_SKIRT_DB_X10  60     /* -2.5 vs +2.5 MHz power, beyond = skirt */
+#define SURVEY_IMD_DB_X10    60
+#define SURVEY_FOUND_MS    2500u
+
+typedef struct {
+    uint8_t ch, gain;
+    uint16_t mhz;
+    int16_t db_x10;      /* pin power, dB x10 over the G83 noise; -999 none */
+    int16_t video;
+    int32_t off_khz;
+    bool vtx;
+} survey_pt_t;
+
+static survey_pt_t s_survey[SURVEY_POINTS];
+
+/* Mean DC-removed power at the pin (G83 noise units) of the unclipped
+ * probes, and the share of clipped probes in per mille. */
+static float survey_power(uint8_t gain, unsigned *clip_pm)
+{
+    uint32_t sum = 0, n = 0, clipped = 0, total = 0;
+    for (unsigned w = 0; w < SURVEY_WINDOWS; ++w) {
+        if (w) vTaskDelay(pdMS_TO_TICKS(1));
+        if (!copy_control_window(s_window, CONTROL_BYTES)) continue;
+        for (size_t at = 0; at + 256u <= CONTROL_BYTES; at += 256u) {
+            const dg_observation_t o = dg_measure_gain(s_window + at, 256u, c5vrx_phase8_gain_lut, 0);
+            ++total;
+            if (o.clip_pm >= 20u) ++clipped;
+            else { sum += o.pwr_x16; ++n; }
+        }
+    }
+    if (clip_pm) *clip_pm = total ? (unsigned)(clipped * 1000u / total) : 1000u;
+    if (!n) return 0.0f;
+    const unsigned max = s_gain.table.max_index;
+    const float mean = (float)sum / 16.0f / (float)n - RX_LEVEL_QUANT_CELLS2;
+    const float to_pin = powf(10.0f, (float)(s_gain.model_db_q8[max] - s_gain.model_db_q8[gain]) / 2560.0f);
+    return mean > 0.0f ? mean * to_pin : 0.0f;
+}
+
+static int survey_db_x10(float rel) { return rel > 0.0f ? (int)lroundf(100.0f * log10f(rel)) : -999; }
+
+/* The highest gain from `start` down that does not clip; returns its power. */
+static float survey_unclipped(uint8_t *gain)
+{
+    unsigned clip = 0;
+    float rel = survey_power(*gain, &clip);
+    while (clip > 100u && *gain > 2u) {
+        *gain = (uint8_t)(*gain > 8u ? *gain - 6u : 2u);
+        receiver_set_gain(*gain);
+        vTaskDelay(pdMS_TO_TICKS(SURVEY_GAIN_MS));
+        rel = survey_power(*gain, &clip);
+    }
+    return rel;
+}
+
+static bool survey_cancel(void) { return boot_pressed(); }
+
+/* Power of point k at a fixed gain (re-measure). */
+static int survey_at(const survey_pt_t *p, uint8_t gain, int offset_khz)
+{
+    if (rf_set_channel(p->ch) != ESP_OK) return -999;
+    if (offset_khz) rf_set_offset_khz(offset_khz);
+    receiver_set_gain(gain);
+    vTaskDelay(pdMS_TO_TICKS(SURVEY_SETTLE_MS));
+    const int db = survey_db_x10(survey_power(gain, NULL));
+    if (offset_khz) rf_set_offset_khz(0);
+    return db;
+}
+
+static void thorough_screen(const char *line1, const char *line2, int percent)
+{
+    status_screen("THOROUGH SCAN", line1, line2, percent);
+}
+
+static void thorough_scan(void)
+{
+    if (!receiver_pause("THOROUGH")) return;
+    const size_t original = rf_channel_index();
+    const uint16_t original_mhz = rf_channel_freq(original);
+    const uint8_t max_gain = rf_gain_table()->max_index, top = receiver_gain_top();
+    s_scan_active = true;
+    s_scan_progress = 0;
+    thorough_screen("MEASURING CHANNELS", "RELEASE SCAN", 0);
+    while (scan_pressed()) vTaskDelay(pdMS_TO_TICKS(TICK_MS));   /* the hold that started it */
+    thorough_screen("MEASURING CHANNELS", "PRESS SCAN TO CANCEL", 0);
+
+    /* Distinct in-range frequencies, ascending. */
+    unsigned n = 0;
+    for (size_t ch = 0; ch < FPV_CHANNELS; ++ch) {
+        const uint16_t f = rf_channel_freq(ch);
+        if (!fast_scan_channel(ch)) continue;
+        bool dup = false;
+        for (unsigned k = 0; k < n; ++k)
+            if (abs((int)s_survey[k].mhz - (int)f) <= 2) dup = true;
+        if (dup) continue;
+        unsigned at = n++;
+        while (at && s_survey[at - 1u].mhz > f) { s_survey[at] = s_survey[at - 1u]; --at; }
+        s_survey[at] = (survey_pt_t){.ch = (uint8_t)ch, .mhz = f, .db_x10 = -999};
+    }
+
+    /* 1. Survey. */
+    bool cancelled = false;
+    const int64_t t0 = esp_timer_get_time();
+    uint8_t gain = top;
+    for (unsigned k = 0; k < n && !cancelled; ++k) {
+        survey_pt_t *p = &s_survey[k];
+        if (survey_cancel()) { cancelled = true; break; }
+        thorough_screen("MEASURING CHANNELS", "PRESS SCAN TO CANCEL", (int)(k * 80u / n));
+        if (rf_set_channel(p->ch) != ESP_OK) continue;
+        gain = (uint8_t)(gain + 12u > top ? top : gain + 12u);   /* neighbours are alike */
+        receiver_set_gain(gain);
+        vTaskDelay(pdMS_TO_TICKS(SURVEY_SETTLE_MS));
+        p->db_x10 = (int16_t)survey_db_x10(survey_unclipped(&gain));
+        p->gain = gain;
+        const analog_video_t v = scan_confidence();
+        p->video = (int16_t)v.confidence;
+        p->off_khz = v.offset_khz;
+        printf("THOROUGH survey %s %u MHz gain=%u level_db=%.1f video=%d offset_khz=%d\n", rf_channel()->name,
+               p->mhz, p->gain, p->db_x10 / 10.0, p->video, (int)p->off_khz);
+    }
+    printf("THOROUGH survey points=%u ms=%lld\n", n, (long long)((esp_timer_get_time() - t0) / 1000));
+
+    /* 2. Peaks with centred video, confirmed at one gain and off-centre. */
+    unsigned found = 0;
+    for (unsigned k = 0; k < n && !cancelled; ++k) {
+        survey_pt_t *p = &s_survey[k];
+        if (p->video < ANALOG_VIDEO_MIN_CONFIDENCE || abs((int)p->off_khz) > 3000) continue;
+        bool peak = true;
+        uint8_t common = p->gain;
+        for (unsigned j = 0; j < n; ++j) {
+            if (j == k || abs((int)s_survey[j].mhz - (int)p->mhz) > (int)SURVEY_PEAK_MHZ) continue;
+            if (s_survey[j].db_x10 > p->db_x10 + SURVEY_STAGE1_DB_X10) peak = false;
+            if (s_survey[j].gain < common) common = s_survey[j].gain;
+        }
+        if (!peak) continue;
+        if (survey_cancel()) { cancelled = true; break; }
+        thorough_screen("CHECKING PEAKS", "PRESS SCAN TO CANCEL", 80 + (int)(k * 20u / n));
+        const int own = survey_at(p, common, 0);
+        for (unsigned j = 0; j < n && peak; ++j) {
+            if (j == k || abs((int)s_survey[j].mhz - (int)p->mhz) > (int)SURVEY_PEAK_MHZ) continue;
+            const int other = survey_at(&s_survey[j], common, 0);
+            /* A tie goes to the more centred of the two. */
+            const bool more_centred = abs((int)s_survey[j].off_khz) < abs((int)p->off_khz) &&
+                                      s_survey[j].video >= ANALOG_VIDEO_MIN_CONFIDENCE;
+            if (other > own || (other == own && more_centred)) {
+                printf("THOROUGH %u MHz: %u MHz is stronger at G%u (%.1f > %.1f dB)\n", p->mhz,
+                       s_survey[j].mhz, common, other / 10.0, own / 10.0);
+                peak = false;
+            }
+        }
+        if (!peak) continue;
+        const int lo = survey_at(p, common, -2500), hi = survey_at(p, common, 2500);
+        printf("THOROUGH %u MHz: peak at G%u level=%.1f dB, -2.5 MHz %.1f, +2.5 MHz %.1f\n", p->mhz, common,
+               own / 10.0, lo / 10.0, hi / 10.0);
+        if (lo > -999 && hi > -999 && abs(lo - hi) > SURVEY_SKIRT_DB_X10) {
+            printf("THOROUGH %u MHz: on a filter skirt (another VTX next door), dropped\n", p->mhz);
+            continue;
+        }
+        p->db_x10 = (int16_t)own;   /* the confirmed level */
+        p->vtx = true;
+        ++found;
+    }
+
+    /* 3. Third-order products of two stronger VTXs. */
+    for (unsigned c = 0; c < n && !cancelled; ++c) {
+        if (!s_survey[c].vtx) continue;
+        for (unsigned a = 0; a < n; ++a)
+            for (unsigned b = 0; b < n; ++b) {
+                if (a == b || a == c || b == c || !s_survey[a].vtx || !s_survey[b].vtx) continue;
+                const int imd = 2 * (int)s_survey[a].mhz - (int)s_survey[b].mhz;
+                const int weaker = s_survey[a].db_x10 < s_survey[b].db_x10 ? s_survey[a].db_x10 : s_survey[b].db_x10;
+                if (abs(imd - (int)s_survey[c].mhz) <= 5 && s_survey[c].db_x10 + SURVEY_IMD_DB_X10 <= weaker &&
+                    s_survey[c].vtx) {
+                    printf("THOROUGH %u MHz: mixing product of %u and %u MHz, dropped\n", s_survey[c].mhz,
+                           s_survey[a].mhz, s_survey[b].mhz);
+                    s_survey[c].vtx = false;
+                    --found;
+                }
+            }
+    }
+
+    /* Pick: the next VTX up from the current one, else the strongest. */
+    int pick = -1, current = -1, strongest = -1;
+    for (unsigned k = 0; k < n; ++k) {
+        if (!s_survey[k].vtx) continue;
+        printf("THOROUGH vtx %u MHz level=%.1f dB\n", s_survey[k].mhz, s_survey[k].db_x10 / 10.0);
+        if (abs((int)s_survey[k].mhz - (int)original_mhz) <= 3) current = (int)k;
+        if (strongest < 0 || s_survey[k].db_x10 > s_survey[strongest].db_x10) strongest = (int)k;
+    }
+    if (current >= 0) {
+        for (unsigned step = 1; step <= n; ++step) {
+            const unsigned k = ((unsigned)current + step) % n;
+            if (s_survey[k].vtx) { pick = (int)k; break; }
+        }
+    } else pick = strongest;
+
+    size_t target = original;
+    if (pick >= 0) {
+        target = s_survey[pick].ch;
+        /* The same frequency in the current band, if the table has it. */
+        const unsigned band = (unsigned)(original / 8u);
+        for (size_t i = band * 8u; i < band * 8u + 8u; ++i)
+            if (rf_channel_freq(i) == s_survey[pick].mhz) target = i;
+    }
+    (void)rf_set_channel(cancelled ? original : target);
+    receiver_set_gain(max_gain);
+
+    if (cancelled) {
+        while (boot_pressed()) vTaskDelay(pdMS_TO_TICKS(TICK_MS));
+    } else {
+        char line1[32], line2[32];
+        if (pick < 0) {
+            snprintf(line1, sizeof(line1), "NO VTX FOUND");
+            snprintf(line2, sizeof(line2), "BACK TO %s", rf_channel()->name);
+        } else {
+            unsigned idx = 0;
+            for (int k = 0; k <= pick; ++k) idx += s_survey[k].vtx;
+            snprintf(line1, sizeof(line1), "%s  %u MHZ", rf_channel()->name, rf_channel()->freq_mhz);
+            snprintf(line2, sizeof(line2), "VTX %u OF %u%s", idx, found, found > 1u ? ", HOLD FOR NEXT" : "");
+        }
+        status_screen(pick < 0 ? "THOROUGH SCAN" : "FOUND", line1, line2, -1);
+        vTaskDelay(pdMS_TO_TICKS(SURVEY_FOUND_MS));
+    }
+    status_screen_end();
+    s_scan_active = false;
+    receiver_resume();
+    printf("THOROUGH result=%s vtx=%u channel=%s %u MHz\n", cancelled ? "cancelled" : pick < 0 ? "none" : "found",
+           found, rf_channel()->name, rf_channel()->freq_mhz);
+    after_retune();
+}
+
 static void cycle_video_standard(void)
 {
     menu_set_standard_mode(s_std_mode == STD_MODE_AUTO ? STD_MODE_NTSC :
@@ -690,6 +954,7 @@ static void command(int c, unsigned *menu_idle)
     case 'b': rf_next_band(); after_retune(); break;
     case 's': scan(); break;
     case 'k': fast_scan(); break;   /* same as a SCAN button (D10) press */
+    case 'K': thorough_scan(); break;   /* same as holding SCAN 0.6 s */
     case 'A': {
         profile_set_live_mode(!profile_live_mode());
         printf("PROFILE live switch %s (saved): %s\n", profile_live_mode() ? "ON" : "OFF",
@@ -808,6 +1073,7 @@ static void control_task(void *arg)
     unsigned settle = RETUNE_SETTLE_TICKS, btn = 0, boot_grace = 20, menu_idle = 0, menu_refresh = 0;
     bool long_fired = false, was_locked = false;
     unsigned scan_btn = 0;
+    bool scan_long = false;
     uint32_t seen_phy = phy_generation(), seen_control = s_control_epoch;
     for (;;) {
         vTaskDelay(pdMS_TO_TICKS(TICK_MS));
@@ -820,7 +1086,7 @@ static void control_task(void *arg)
         /* A calibration status screen or the boot logo owns the picture: no
          * menu, no idle exit. */
         if (menu_status_active() || menu_splash_active()) {
-            btn = 0; scan_btn = 0; long_fired = false; menu_idle = 0; continue;
+            btn = 0; scan_btn = 0; scan_long = false; long_fired = false; menu_idle = 0; continue;
         }
         if (boot_grace) { --boot_grace; btn = 0; long_fired = false; }
         else if (gpio_get_level(BOOT_BUTTON) == 0) {
@@ -840,12 +1106,16 @@ static void control_task(void *arg)
             long_fired = false;
         }
         /* SCAN button (D10): a press of 0.1 s or more starts the fast scan on
-         * release; a press during the scan cancels it (fast_scan waits for the
+         * release, holding it 0.6 s the thorough scan; a press during the scan cancels it (fast_scan waits for the
          * release). Ignored while the menu is open. */
-        if (!boot_grace && scan_pressed()) ++scan_btn;
-        else if (scan_btn) {
-            if (scan_btn >= 2 && !s_menu_active) fast_scan();
+        if (!boot_grace && scan_pressed()) {
+            /* Held 0.6 s: the thorough scan starts at once (it waits for
+             * the release itself). */
+            if (++scan_btn == LONG_TICKS && !s_menu_active) { scan_long = true; thorough_scan(); }
+        } else if (scan_btn) {
+            if (!scan_long && scan_btn >= 2 && !s_menu_active) fast_scan();
             scan_btn = 0;
+            scan_long = false;
         }
         if (s_menu_active) {
             /* The dBm on the CHANNEL page: the gain observer stands still in

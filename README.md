@@ -284,6 +284,21 @@ open the menu (menu: select).
 > above Espressif's documented C5 range (5885 MHz), are not characterised,
 > and E7 gave consistent false positives. They stay selectable in the menu.
 >
+> **Thorough scan: hold SCAN for 0.6 s** (console `K`). Meant for two or
+> more drones on at once, where the fast scan can stop on a channel that
+> only carries another drone's signal through the filter edge (a
+> black-and-white or noisy picture): between two VTXs ~40 MHz apart a
+> channel sees both, and two strong VTXs also mix in the receiver into
+> extra carriers. The thorough scan measures the received level of every
+> channel first (each at its own highest unclipped gain, referred to the
+> antenna pin), then accepts only channels that are the strongest within
+> ±15 MHz, have centred video, pass a ±2.5 MHz filter-edge check and are
+> not a mixing product (2A−B) of two stronger VTXs. It locks on to the
+> strongest VTX; if you are already on one, it goes to the next one up in
+> frequency, so holding SCAN again steps through the drones. The FOUND
+> screen shows `VTX 1 OF 2`. It takes about 2–4 s; a SCAN or BOOT press
+> cancels it. Every step is logged as `THOROUGH …` on the serial console.
+>
 > **Why D10:** D0, D1 and D2 carry the receiver's internal IQ signals and
 > must stay unconnected; D3 is a boot strapping pin. D10 is free unless the
 > EXPERIMENTAL **Clock Pin D10** option is ON: then the firmware drives D10
@@ -291,7 +306,7 @@ open the menu (menu: select).
 > `[SCAN BUTTON] … disabled`). The 1 kΩ series resistor protects the pin
 > if the button is pressed while that clock is on.
 >
-> This fast-scan change is a modification of
+> The fast and thorough scans are a modification of
 > [C5VRX](https://github.com/Twotoz/C5VRX) by Twotoz and the C5VRX
 > contributors; it is not an official C5VRX release. Visit the
 > [official C5VRX website](https://twotoz.github.io/C5VRX/) for the original
@@ -313,7 +328,7 @@ case-sensitive, without Enter; `h` lists what your firmware supports.
 | Key | Action |
 | --- | --- |
 | `T` / `h` | Status / help |
-| `b` / `c` / `s` / `k` | Next band / next channel / scan / fast scan (fork, same as the SCAN button) |
+| `b` / `c` / `s` / `k` / `K` | Next band / next channel / scan / fast scan / thorough scan (fork, same as a SCAN press / SCAN held 0.6 s) |
 | `o` / `n` / `x` / `e` | Open menu / next item / select / exit |
 | `v` / `g` / `G` | Video standard / output level / gain |
 | `F` / `B` / `C` | Calibrate current filter / full RF optimization / read-only calibration report |
